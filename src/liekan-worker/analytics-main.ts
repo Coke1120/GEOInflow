@@ -19,7 +19,7 @@ import {
 import { withAnalysisPermit } from '../lib/liekan/upstream/analysis-background';
 import {
   GEO_SNAPSHOT_QUEUE,
-  processGeoSnapshotJob,
+  processGeoSnapshotDelivery,
   reconcileGeoSnapshots,
   type GeoSnapshotJob,
 } from '../lib/liekan/upstream/geo-weight-snapshots';
@@ -34,6 +34,7 @@ import {
 import { analyticsRedis } from '../lib/liekan/upstream/analytics-redis';
 import prisma from '../lib/prisma';
 import { processAnalyticsRefresh, readAnalyticsHotStrongVersion } from './analytics-refresh';
+import { runAnalyticsMaintenance } from './analytics-maintenance';
 
 const boss = new PgBoss({
   connectionString: process.env.DATABASE_URL,
@@ -50,14 +51,14 @@ async function pump() {
   if (stopped || pumping) return;
   pumping = true;
   try {
-    await bootstrapAnalysisHistory();
-    await reconcileAnalysisRollups();
-    await pumpDashboardDemand();
-    await pumpAnalysisQueries(boss);
-    await pumpAnalysisBuilds(boss);
-    await pumpAnalyticsHot(boss, readAnalyticsHotStrongVersion);
-  } catch {
-    /* A maintenance failure leaves persistent hot demand for the next pass. */
+    await runAnalyticsMaintenance({
+      bootstrapAnalysisHistory,
+      reconcileAnalysisRollups,
+      pumpDashboardDemand,
+      pumpAnalysisQueries: () => pumpAnalysisQueries(boss),
+      pumpAnalysisBuilds: () => pumpAnalysisBuilds(boss),
+      pumpAnalyticsHot: () => pumpAnalyticsHot(boss, readAnalyticsHotStrongVersion),
+    });
   } finally {
     pumping = false;
   }
@@ -67,18 +68,16 @@ await boss.work<GeoSnapshotJob>(
   GEO_SNAPSHOT_QUEUE,
   { localConcurrency: 1, batchSize: 1, pollingIntervalSeconds: 1 },
   async jobs => {
-    for (const job of jobs)
-      if (!stopped)
-        await withAnalysisPermit('interactive', () => processGeoSnapshotJob(job.data, boss));
+    for (const job of jobs) if (!stopped) await processGeoSnapshotDelivery(job, boss);
   },
 );
 const geoMaintenance = setInterval(() => {
   if (!stopped) {
-    void reconcileGeoSnapshots(boss).catch(() => {});
-    void probeAnalysisExpansion().catch(() => {});
+    void runAnalyticsMaintenance({ reconcileGeoSnapshots: () => reconcileGeoSnapshots(boss) });
+    void runAnalyticsMaintenance({ probeAnalysisExpansion });
   }
 }, 60000);
-void reconcileGeoSnapshots(boss).catch(() => {});
+void runAnalyticsMaintenance({ reconcileGeoSnapshots: () => reconcileGeoSnapshots(boss) });
 await boss.work<AnalyticsRefreshJob>(
   ANALYTICS_QUEUE,
   { localConcurrency: 1, batchSize: 1, pollingIntervalSeconds: 1 },
