@@ -1,7 +1,7 @@
 import { currentAnalysisPermit } from './analysis-permit-context';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fromPrisma, type PgBoss } from 'pg-boss';
+import { fromPrisma, type Job, type PgBoss } from 'pg-boss';
 import { formatInTimeZone } from 'date-fns-tz';
 import prisma, { getRawQueryClient } from '@/lib/prisma';
 import type {
@@ -28,6 +28,7 @@ import {
 } from './geo-weight';
 import { LiekanError } from './errors';
 import { noteCacheResult } from './cache-context';
+import { withAnalysisPermit } from './analysis-background';
 
 export const GEO_SNAPSHOT_QUEUE = 'liekan-geo-weight-snapshot';
 export const GEO_SNAPSHOT_LIMITS = Object.freeze({
@@ -769,6 +770,29 @@ async function failed(head: Head, error: unknown, boss: PgBoss) {
     if (!terminal) await send(tx, boss, head.id, retryAt);
   });
 }
+export async function processGeoSnapshotDelivery(job: Job<GeoSnapshotJob>, boss: PgBoss) {
+  const permit = await withAnalysisPermit('interactive', () =>
+    processGeoSnapshotJob(job.data, boss),
+  );
+  if (permit.acquired) return;
+
+  await transaction(async tx => {
+    const [head] = await tx.query<{ id: string }>(
+      "SELECT id FROM liekan_geo_weight_head WHERE id=$1::uuid AND job_id=$2::uuid AND task_status='queued' FOR UPDATE",
+      job.data.headId,
+      job.id,
+    );
+    // Settle this delivery and persist its replacement together. The snapshot has not been claimed.
+    await boss.fail(
+      GEO_SNAPSHOT_QUEUE,
+      job,
+      { code: 'analysis-permit-unavailable' },
+      { db: fromPrisma(tx.raw) },
+    );
+    if (head) await send(tx, boss, head.id, new Date(Date.now() + 5000));
+  });
+}
+
 export async function processGeoSnapshotJob(_job: GeoSnapshotJob, boss: PgBoss) {
   const head = await claim();
   if (!head) return;
