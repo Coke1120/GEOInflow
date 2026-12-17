@@ -83,8 +83,13 @@ vi.mock('./context', () => ({
     const name = Array.isArray(key) ? key[0] : key;
     mocks.queries.push(key);
     mocks.loaders[name] = load;
+    const data =
+      typeof mocks.query[name] === 'function' ? mocks.query[name](key) : mocks.query[name];
     return {
-      data: typeof mocks.query[name] === 'function' ? mocks.query[name](key) : mocks.query[name],
+      data:
+        /^website-management-(stats|today)$/.test(name) && Array.isArray(data)
+          ? data.filter(row => key[1].includes(row.id))
+          : data,
       isPending: false,
       isFetching: false,
       error: null,
@@ -764,7 +769,7 @@ describe('core form flows', () => {
           heatmapEnabled: false,
           sampleRate: 0.5,
           heatmapSampleRate: 0.15,
-          maskLevel: 'moderate',
+          maskLevel: 'strict',
           maxDuration: 600000,
           blockSelector: '',
         },
@@ -1063,6 +1068,32 @@ describe('core form flows', () => {
     expect(mocks.post).not.toHaveBeenCalled();
     expect(screen.queryByText(/data-website-id=/)).not.toBeInTheDocument();
   });
+  it('renders both website settings panels with unique identities across rerenders', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      mocks.query['site-record'] = mocks.context.site;
+      const view = render(<CorePages page="website-settings" />);
+      const display = screen.getByRole('heading', { name: '数据展示' });
+      const installation = screen.getByRole('heading', { name: '数据接入' });
+
+      view.rerender(<CorePages page="website-settings" />);
+      expect(screen.getByRole('heading', { name: '数据展示' })).toBe(display);
+      expect(screen.getByRole('heading', { name: '数据接入' })).toBe(installation);
+
+      mocks.context.siteId = 'site-2';
+      mocks.context.site = { ...mocks.context.site, id: 'site-2' };
+      mocks.query['site-record'] = mocks.context.site;
+      view.rerender(<CorePages page="website-settings" />);
+      expect(screen.getByRole('heading', { name: '数据展示' })).not.toBe(display);
+      expect(screen.getByRole('heading', { name: '数据接入' })).not.toBe(installation);
+      expect(consoleError).not.toHaveBeenCalledWith(
+        expect.stringContaining('Encountered two children with the same key'),
+        expect.anything(),
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
   it('derives settings sections from the URL and binds collection operations to the current website', async () => {
     mocks.context.query.section = 'collection';
     mocks.query['site-record'] = mocks.context.site;
@@ -1219,9 +1250,7 @@ describe('core form flows', () => {
     };
     mocks.context.query = { section: 'install' };
     render(<CorePages page="website-settings" />);
-    expect(
-      screen.getByRole('heading', { name: '接入设置已保存', level: 3 }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '接入设置已保存', level: 3 })).toBeInTheDocument();
     expect(screen.getAllByText('检查已延后')).toHaveLength(2);
     expect(screen.getByRole('link', { name: '服务器安装页面' })).toHaveAttribute(
       'href',

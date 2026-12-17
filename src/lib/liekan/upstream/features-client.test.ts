@@ -18,6 +18,116 @@ import {
 } from './features-client';
 import { freshnessExpiry, withClientFreshness } from './client-freshness';
 
+it('returns a scheduled report immediately without polling when the page requests a status result', async () => {
+  vi.useFakeTimers();
+  const fetcher = vi
+    .fn()
+    .mockResolvedValue(
+      Response.json(
+        { status: 'scheduled' },
+        { status: 202, headers: { 'X-Liekan-Read-Path': 'scheduled' } },
+      ),
+    );
+  vi.stubGlobal('fetch', fetcher);
+  try {
+    let received: any;
+    const reading = featureApi
+      .get(
+        '/liekan/websites/11111111-1111-4111-8111-111111111111/page-report',
+        { resource: 'overview', startAt: 1, endAt: 2 },
+        undefined,
+        { waitForResult: false },
+      )
+      .then(value => {
+        received = value;
+      });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(received).toMatchObject({ status: 'preparing' });
+    await reading;
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('waits for a scheduled overview by rereading the same report', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json(
+        { status: 'scheduled' },
+        { status: 202, headers: { 'X-Liekan-Read-Path': 'scheduled', 'Retry-After': '5' } },
+      ),
+    )
+    .mockResolvedValueOnce(Response.json({ report: 'published' }));
+  vi.stubGlobal('fetch', fetcher);
+  try {
+    const pending = featureApi.get(
+      '/liekan/websites/11111111-1111-4111-8111-111111111111/page-report',
+      { resource: 'overview', startAt: 1, endAt: 2, refresh: '1' },
+    );
+    const checked = expect(pending).resolves.toEqual({ report: 'published' });
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await checked;
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls[1][0].href).toBe(fetcher.mock.calls[0][0].href);
+    expect(fetcher.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'GET']);
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('carries the overview page selection to the shared job result', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  const site = '11111111-1111-4111-8111-111111111111';
+  const id = '22222222-2222-4222-8222-222222222222';
+  const job = {
+    id,
+    websiteId: site,
+    status: 'queued',
+    queuedAt: '2026-01-01',
+    startedAt: null,
+    completedAt: null,
+    generatedAt: null,
+    expiresAt: null,
+    errorCode: null,
+    retryAfterMs: 1000,
+    resultUrl: `/liekan/websites/${site}/overview-jobs/${id}/result`,
+  };
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ analysisJob: job }, { status: 202 }))
+    .mockResolvedValueOnce(Response.json({ analysisJob: { ...job, status: 'ready' } }))
+    .mockResolvedValueOnce(Response.json({ tables: { topBody: [{ path: '/second' }] } }));
+  vi.stubGlobal('fetch', fetcher);
+  try {
+    const pending = featureApi.get(`/liekan/websites/${site}/page-report`, {
+      resource: 'overview',
+      startAt: 1,
+      endAt: 2,
+      tp_topBody: 2,
+    });
+    const checked = expect(pending).resolves.toMatchObject({
+      tables: { topBody: [{ path: '/second' }] },
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await checked;
+    expect(fetcher.mock.calls[1][0].search).toBe('');
+    expect(fetcher.mock.calls[2][0].searchParams.get('tp_topBody')).toBe('2');
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
 it.each([true, false])(
   'resumes an idle handle once and bounds rapid repeated idle failures: %s',
   async success => {
@@ -52,7 +162,10 @@ it.each([true, false])(
       .mockResolvedValueOnce(
         Response.json({ analysisJob: { ...job, status: 'failed', errorCode: 'analysis-idle' } }),
       );
-    vi.stubGlobal('fetch', fetcher);
+    const release = vi.fn(async () => Response.json({ released: true }));
+    vi.stubGlobal('fetch', (url: any, options: any) =>
+      options?.method === 'DELETE' ? release() : fetcher(url, options),
+    );
     try {
       const pending = featureApi.get(`/liekan/websites/${site}/page-report`, {
         resource: 'ai/pages',
@@ -65,6 +178,7 @@ it.each([true, false])(
       await vi.advanceTimersByTimeAsync(3000);
       await checked;
       expect(fetcher).toHaveBeenCalledTimes(success ? 3 : 4);
+      expect(release).toHaveBeenCalledTimes(success ? 1 : 2);
     } finally {
       vi.useRealTimers();
       vi.restoreAllMocks();
@@ -72,6 +186,130 @@ it.each([true, false])(
     }
   },
 );
+
+it('resumes each new visible reading round without repeating immediate idle failures', async () => {
+  vi.useFakeTimers();
+  let visible = 'visible';
+  vi.spyOn(document, 'visibilityState', 'get').mockImplementation(
+    () => visible as DocumentVisibilityState,
+  );
+  const site = '11111111-1111-4111-8111-111111111111',
+    id = '22222222-2222-4222-8222-222222222222';
+  const job = {
+    id,
+    websiteId: site,
+    status: 'running',
+    queuedAt: '2026-01-01',
+    startedAt: null,
+    completedAt: null,
+    generatedAt: null,
+    expiresAt: null,
+    errorCode: null,
+    retryAfterMs: 1000,
+    resultUrl: `/liekan/websites/${site}/analytics-jobs/${id}/result`,
+  };
+  let submissions = 0;
+  vi.stubGlobal('fetch', async (url: URL, options: RequestInit) => {
+    if (options?.method === 'DELETE') return Response.json({ released: true });
+    if (url.pathname.endsWith('/page-report'))
+      return ++submissions === 3
+        ? Response.json({ synthetic: 'resumed twice' })
+        : Response.json({ analysisJob: job }, { status: 202 });
+    return Response.json(
+      { error: { code: 'analysis-idle', message: 'expired viewer' } },
+      { status: 410 },
+    );
+  });
+  const controller = new AbortController();
+  try {
+    const pending = featureApi.get(
+      `/liekan/websites/${site}/page-report`,
+      { resource: 'ai/pages', startAt: 3, endAt: 4 },
+      controller.signal,
+    );
+    const checked = expect(pending).resolves.toEqual({ synthetic: 'resumed twice' });
+    void checked.catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(submissions).toBe(1);
+    for (let round = 0; round < 2; round++) {
+      visible = 'hidden';
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(20000);
+      visible = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    await checked;
+    expect(submissions).toBe(3);
+  } finally {
+    controller.abort();
+    vi.useRealTimers();
+  }
+});
+it('keeps a delayed old release from expiring a rejoined running task', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  const site = '11111111-1111-4111-8111-111111111111',
+    id = '22222222-2222-4222-8222-222222222222';
+  const job = {
+    id,
+    websiteId: site,
+    status: 'running',
+    queuedAt: '2026-01-01',
+    startedAt: null,
+    completedAt: null,
+    generatedAt: null,
+    expiresAt: null,
+    errorCode: null,
+    retryAfterMs: 1000,
+    resultUrl: `/liekan/websites/${site}/analytics-jobs/${id}/result`,
+  };
+  const active = new Set<string>(),
+    submissions: string[] = [],
+    releases: (() => void)[] = [];
+  let polls = 0;
+  vi.stubGlobal('fetch', async (url: URL, options: RequestInit) => {
+    const viewer = new Headers(options?.headers).get('X-Liekan-View');
+    if (options?.method === 'DELETE')
+      return new Promise<Response>(resolve =>
+        releases.push(() => {
+          active.delete(viewer);
+          resolve(Response.json({ released: true }));
+        }),
+      );
+    if (url.pathname.endsWith('/page-report')) {
+      submissions.push(viewer);
+      active.add(viewer);
+      if (submissions.length === 2) releases[0]();
+      return Response.json({ analysisJob: job }, { status: 202 });
+    }
+    if (url.pathname.endsWith('/result')) return Response.json({ synthetic: 'running result' });
+    if (++polls === 1 || !active.has(viewer))
+      return Response.json(
+        { error: { code: 'analysis-idle', message: 'expired viewer' } },
+        { status: 410 },
+      );
+    return Response.json({ analysisJob: { ...job, status: 'ready' } });
+  });
+  const controller = new AbortController();
+  try {
+    const pending = featureApi.get(
+      `/liekan/websites/${site}/page-report`,
+      { resource: 'ai/pages', startAt: 5, endAt: 6 },
+      controller.signal,
+    );
+    const checked = expect(pending).resolves.toEqual({ synthetic: 'running result' });
+    void checked.catch(() => {});
+    await vi.advanceTimersByTimeAsync(3000);
+    await checked;
+    expect(submissions).toHaveLength(2);
+    expect(new Set(submissions).size).toBe(2);
+  } finally {
+    controller.abort();
+    for (const release of releases) release();
+    vi.useRealTimers();
+  }
+});
 
 it('keeps previous and final async populations with their own exact range and freshness headers', async () => {
   vi.useFakeTimers();
@@ -223,6 +461,46 @@ it('isolates a revoked website within a summary batch while retaining accessible
   expect(rows.find(row => row.id === 'b').views).toBe(7);
   expect(rows.find(row => row.id === 'revoked').error.status).toBe(403);
 });
+
+it('bounds in-flight website summary requests and skips a cancelled queued website', async () => {
+  const completions = new Map<string, () => void>();
+  const fetcher = vi.fn(
+    (url: URL) =>
+      new Promise<Response>(resolve => {
+        const id = url.searchParams.get('ids')!;
+        completions.set(id, () => resolve(Response.json([{ id }])));
+      }),
+  );
+  vi.stubGlobal('fetch', fetcher);
+  try {
+    const range = { startAt: 1, endAt: 2, timezone: 'UTC' };
+    const controllers = Array.from({ length: 5 }, () => new AbortController());
+    const requests = controllers.map(({ signal }, index) =>
+      getFeatureWebsiteSummary([String(index)], range, signal),
+    );
+    const settled = Promise.allSettled(requests);
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
+    expect([...completions.keys()]).toEqual(['0', '1', '2']);
+
+    controllers[3].abort();
+    completions.get('1')!();
+    await vi.waitFor(() => expect(completions.has('4')).toBe(true));
+    for (const complete of completions.values()) complete();
+
+    const results = await settled;
+    expect(results.map(result => result.status)).toEqual([
+      'fulfilled',
+      'fulfilled',
+      'fulfilled',
+      'rejected',
+      'fulfilled',
+    ]);
+    expect([...completions.keys()]).toEqual(['0', '1', '2', '4']);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it('cancels pre-save website reads so their late results cannot refresh the cache', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const key = ['liekan', 'site', undefined, 'overview'];
@@ -617,3 +895,57 @@ it.each(['ready', 'queued', 'running', 'failed'])(
       expect(serializeClientFreshness(result).expiresAt).toBe(now + 86400000);
   },
 );
+
+it('merges identical page reads and releases one transport lease after the last reader finishes', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  const site = '11111111-1111-4111-8111-111111111111',
+    id = '22222222-2222-4222-8222-222222222222';
+  const job = {
+    id,
+    websiteId: site,
+    status: 'queued',
+    queuedAt: '2026-01-01',
+    startedAt: null,
+    completedAt: null,
+    generatedAt: null,
+    expiresAt: null,
+    errorCode: null,
+    retryAfterMs: 1000,
+    resultUrl: `/liekan/websites/${site}/analytics-jobs/${id}/result`,
+  };
+  const fetcher = vi.fn(async (url: URL, options: any) => {
+    if (options?.method === 'DELETE') return Response.json({ released: true });
+    if (url.pathname.endsWith('/result')) return Response.json({ synthetic: 'shared' });
+    if (url.pathname.endsWith('/' + id))
+      return Response.json({ analysisJob: { ...job, status: 'ready' } });
+    return Response.json({ analysisJob: job }, { status: 202 });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  try {
+    const controller = new AbortController(),
+      params = { resource: 'ai/pages', startAt: 11, endAt: 22 };
+    const first = featureRequest(
+      'GET',
+      `/liekan/websites/${site}/page-report`,
+      params,
+      controller.signal,
+    ).catch(error => error);
+    const second = featureRequest('GET', `/liekan/websites/${site}/page-report`, params);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    controller.abort();
+    expect((await first).name).toBe('AbortError');
+    expect(fetcher.mock.calls[0][1].signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await second).toEqual({ synthetic: 'shared' });
+    expect(fetcher.mock.calls.filter(([, o]) => o?.method === 'DELETE')).toHaveLength(1);
+    const views = fetcher.mock.calls.map(([, o]) => o.headers['X-Liekan-View']);
+    expect(new Set(views).size).toBe(1);
+    expect(views[0]).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});

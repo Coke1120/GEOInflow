@@ -7,6 +7,7 @@ import prisma, { getSchema } from '@/lib/prisma';
 import redis from '@/lib/redis';
 import { sanitizeSortFilters } from '@/lib/sort';
 import type { PageResult, QueryFilters } from '@/lib/types';
+import { warehouseIntakeEnabled } from '@/lib/liekan/warehouse/runtime';
 
 const WEBSITE_SORT_FIELDS = ['name', 'domain', 'createdAt'] as const;
 
@@ -20,7 +21,8 @@ export type WebsiteListItem = Website & {
 };
 
 const DELETE_BATCH = 5000;
-const PURGE_ATTEMPTS = 5;
+// Large website cleanup retains one atomic authority boundary with a bounded total budget.
+const WEBSITE_MUTATION_TIMEOUT_MS = 10 * 60 * 1000;
 const UMAMI_TABLES_BEFORE_EVENT_SAFETY = [
   'session_replay_saved',
   'session_replay',
@@ -78,11 +80,10 @@ function websiteBatchDeleteSql(table: string, keys: string[], where: string) {
   const columns = keys.length ? keys : ['ctid'];
   for (const column of columns) assertSqlIdentifier(column);
   const list = columns.join(',');
-  // shortcut: 5000-row batches, lower DELETE_BATCH if one batch exceeds the 30s transaction
   return `DELETE FROM ${table} WHERE (${list}) IN (SELECT ${list} FROM ${table} WHERE ${where} LIMIT ${DELETE_BATCH})`;
 }
 
-async function inShortTransaction<T>(fn: (tx: any) => Promise<T>) {
+async function withWebsiteMutation<T>(fn: (tx: any) => Promise<T>) {
   return prisma.transaction(
     async tx => {
       const schema = getSchema();
@@ -90,36 +91,42 @@ async function inShortTransaction<T>(fn: (tx: any) => Promise<T>) {
         assertSqlIdentifier(schema);
         await tx.$executeRawUnsafe(`SET LOCAL search_path TO "${schema}"`);
       }
+      await tx.$executeRawUnsafe("SET LOCAL statement_timeout TO '30s'");
       return fn(tx);
     },
-    { timeout: 30000 },
+    { timeout: WEBSITE_MUTATION_TIMEOUT_MS, maxWait: 10000 },
   );
 }
 
-async function primaryKeyColumns(table: string) {
-  const rows = await inShortTransaction(tx =>
-    tx.$queryRawUnsafe(
-      `SELECT a.attname AS name
+async function primaryKeyColumns(tx: any, table: string) {
+  const rows = await tx.$queryRawUnsafe(
+    `SELECT a.attname AS name
        FROM pg_index i
        JOIN pg_attribute a
          ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) AND a.attnum > 0 AND NOT a.attisdropped
        WHERE i.indrelid = to_regclass($1) AND i.indisprimary
        ORDER BY array_position(i.indkey, a.attnum)`,
-      table,
-    ),
+    table,
   );
   return (rows as { name: string }[]).map(row => row.name);
 }
 
-async function deleteInBatches(table: string, websiteId: string, where = 'website_id = $1::uuid') {
-  const sql = websiteBatchDeleteSql(table, await primaryKeyColumns(table), where);
+async function deleteInBatches(
+  tx: any,
+  table: string,
+  websiteId: string,
+  where = 'website_id = $1::uuid',
+) {
+  const sql = websiteBatchDeleteSql(table, await primaryKeyColumns(tx, table), where);
   for (;;) {
-    const removed = Number(await inShortTransaction(tx => tx.$executeRawUnsafe(sql, websiteId)));
-    if (!Number.isFinite(removed) || removed < DELETE_BATCH) break;
+    const removed = Number(await tx.$executeRawUnsafe(sql, websiteId));
+    if (!Number.isSafeInteger(removed) || removed < 0)
+      throw new Error('Invalid deletion batch count');
+    if (removed < DELETE_BATCH) break;
   }
 }
 
-async function deleteEventDataLinkedToWebsite(websiteId: string) {
+async function deleteEventDataLinkedToWebsite(tx: any, websiteId: string) {
   const sql = `DELETE FROM event_data WHERE (ctid) IN (
     SELECT event_data.ctid FROM event_data
     JOIN website_event ON event_data.website_event_id = website_event.event_id
@@ -127,61 +134,73 @@ async function deleteEventDataLinkedToWebsite(websiteId: string) {
     LIMIT ${DELETE_BATCH}
   )`;
   for (;;) {
-    const removed = Number(await inShortTransaction(tx => tx.$executeRawUnsafe(sql, websiteId)));
-    if (!Number.isFinite(removed) || removed < DELETE_BATCH) break;
+    const removed = Number(await tx.$executeRawUnsafe(sql, websiteId));
+    if (!Number.isSafeInteger(removed) || removed < 0)
+      throw new Error('Invalid deletion batch count');
+    if (removed < DELETE_BATCH) break;
   }
 }
 
-async function purgeUmamiFacts(websiteId: string) {
-  for (const table of UMAMI_TABLES_BEFORE_EVENT_SAFETY) await deleteInBatches(table, websiteId);
-  await deleteEventDataLinkedToWebsite(websiteId);
-  for (const table of UMAMI_TABLES_AFTER_EVENT_SAFETY) await deleteInBatches(table, websiteId);
+async function purgeUmamiFacts(tx: any, websiteId: string) {
+  for (const table of UMAMI_TABLES_BEFORE_EVENT_SAFETY) await deleteInBatches(tx, table, websiteId);
+  await deleteEventDataLinkedToWebsite(tx, websiteId);
+  for (const table of UMAMI_TABLES_AFTER_EVENT_SAFETY) await deleteInBatches(tx, table, websiteId);
 }
 
-async function cascadedWebsiteTables() {
-  const rows = await inShortTransaction(tx => tx.$queryRawUnsafe(WEBSITE_CASCADE_SQL));
+async function cascadedWebsiteTables(tx: any) {
+  const rows = await tx.$queryRawUnsafe(WEBSITE_CASCADE_SQL);
   return (rows as { name: string }[]).map(row => {
     assertSqlIdentifier(row.name);
     return row.name;
   });
 }
 
-async function purgeResetFacts(websiteId: string) {
+async function purgeResetFacts(tx: any, websiteId: string) {
   const lifecycle = await import('@/lib/liekan/upstream/lifecycle');
-  for (const table of HISTORY_REPAIR_TABLES) await deleteInBatches(table, websiteId);
-  for (const table of lifecycle.LIEKAN_GEO_TABLES) await deleteInBatches(table, websiteId);
-  for (const table of lifecycle.LIEKAN_RESET_FACT_TABLES) await deleteInBatches(table, websiteId);
+  for (const table of HISTORY_REPAIR_TABLES) await deleteInBatches(tx, table, websiteId);
+  for (const table of lifecycle.LIEKAN_GEO_TABLES) await deleteInBatches(tx, table, websiteId);
+  for (const table of lifecycle.LIEKAN_RESET_FACT_TABLES)
+    await deleteInBatches(tx, table, websiteId);
   await deleteInBatches(
+    tx,
     'liekan_crawler_check',
     websiteId,
     "website_id = $1::uuid AND state NOT IN('queued','running')",
   );
-  for (const table of lifecycle.LIEKAN_RESET_TAIL_TABLES) await deleteInBatches(table, websiteId);
-  await purgeUmamiFacts(websiteId);
+  for (const table of lifecycle.LIEKAN_RESET_TAIL_TABLES)
+    await deleteInBatches(tx, table, websiteId);
+  await purgeUmamiFacts(tx, websiteId);
 }
 
-async function purgeDeleteFacts(websiteId: string, cloudMode: boolean) {
+async function purgeDeleteFacts(tx: any, websiteId: string, cloudMode: boolean) {
   const lifecycle = await import('@/lib/liekan/upstream/lifecycle');
   // Hard delete would cascade these inside the website-row transaction.
   if (!cloudMode) {
-    for (const table of await cascadedWebsiteTables()) await deleteInBatches(table, websiteId);
-  }
-  for (const table of HISTORY_REPAIR_TABLES) await deleteInBatches(table, websiteId);
-  for (const table of lifecycle.LIEKAN_GEO_TABLES) await deleteInBatches(table, websiteId);
-  for (const table of lifecycle.LIEKAN_DELETE_FACT_TABLES) await deleteInBatches(table, websiteId);
-  await purgeUmamiFacts(websiteId);
-}
-
-async function commitAfterPurge<T>(purge: () => Promise<void>, commit: () => Promise<T>) {
-  for (let attempt = 1; ; attempt++) {
-    await purge();
-    try {
-      return await commit();
-    } catch (error) {
-      // shortcut: five purge attempts, raise the cap if the final 30s transaction still times out
-      if ((error as { code?: string })?.code !== 'P2028' || attempt >= PURGE_ATTEMPTS) throw error;
+    for (const table of await cascadedWebsiteTables(tx)) {
+      if (table === 'liekan_robots_deployment') {
+        // Detach only this website's rollback links before removing parents in separate SQL batches.
+        for (;;) {
+          const changed = Number(
+            await tx.$executeRawUnsafe(
+              `UPDATE liekan_robots_deployment SET rollback_of=NULL WHERE id IN (
+              SELECT child.id FROM liekan_robots_deployment child
+              JOIN liekan_robots_deployment parent ON parent.id=child.rollback_of
+              WHERE child.website_id=$1::uuid AND parent.website_id=$1::uuid LIMIT ${DELETE_BATCH}
+            )`,
+              websiteId,
+            ),
+          );
+          if (changed < DELETE_BATCH) break;
+        }
+      }
+      await deleteInBatches(tx, table, websiteId);
     }
   }
+  for (const table of HISTORY_REPAIR_TABLES) await deleteInBatches(tx, table, websiteId);
+  for (const table of lifecycle.LIEKAN_GEO_TABLES) await deleteInBatches(tx, table, websiteId);
+  for (const table of lifecycle.LIEKAN_DELETE_FACT_TABLES)
+    await deleteInBatches(tx, table, websiteId);
+  await purgeUmamiFacts(tx, websiteId);
 }
 
 async function deleteWebsiteDependentData(tx: any, websiteId: string) {
@@ -395,67 +414,79 @@ export async function updateWebsite(
 
 export async function resetWebsite(websiteId: string, identity?: { userId: string }) {
   const cloudMode = !!process.env.CLOUD_MODE;
-  await inShortTransaction(async tx => {
+  if (warehouseIntakeEnabled()) {
+    await (await import('@/lib/liekan/upstream/warehouse-lifecycle')).deleteWarehouseStatistics(
+      websiteId,
+      'reset',
+      identity,
+    );
+    const data = await prisma.client.website.findUnique({ where: { id: websiteId } });
+    if (cloudMode) await redis.client.set(`website:${websiteId}`, data);
+    return data;
+  }
+
+  const data = await withWebsiteMutation(async tx => {
+    // Keep website, actor and team locks through every batch and the final state change.
     await (await import('@/lib/liekan/upstream/server')).lockWritableWebsite(
       tx,
       websiteId,
       identity,
     );
+    await purgeResetFacts(tx, websiteId);
+    await (await import('@/lib/liekan/upstream/lifecycle')).resetLiekanStatistics(
+      tx,
+      websiteId,
+      identity,
+    );
+    await deleteWebsiteDependentData(tx, websiteId);
+    const website = await tx.website.update({
+      where: { id: websiteId },
+      data: { resetAt: new Date() },
+    });
+    await bumpAnalyticsRevision(tx, 'website', websiteId);
+    return website;
   });
-
-  const data = await commitAfterPurge(
-    () => purgeResetFacts(websiteId),
-    () =>
-      inShortTransaction(async tx => {
-        await (await import('@/lib/liekan/upstream/lifecycle')).resetLiekanStatistics(
-          tx,
-          websiteId,
-          identity,
-        );
-        await deleteWebsiteDependentData(tx, websiteId);
-        const website = await tx.website.update({
-          where: { id: websiteId },
-          data: { resetAt: new Date() },
-        });
-        await bumpAnalyticsRevision(tx, 'website', websiteId);
-        return website;
-      }),
-  );
   invalidateWebsiteAnalytics(websiteId);
   if (cloudMode) await redis.client.set(`website:${websiteId}`, data);
   return data;
 }
 
-export async function deleteWebsite(websiteId: string) {
+export async function deleteWebsite(websiteId: string, identity?: { userId: string }) {
   const cloudMode = !!process.env.CLOUD_MODE;
-  const data = await commitAfterPurge(
-    () => purgeDeleteFacts(websiteId, cloudMode),
-    () =>
-      inShortTransaction(async tx => {
-        await (await import('@/lib/liekan/upstream/lifecycle')).stopWebsiteSources(
-          tx,
-          websiteId,
-          true,
-        );
-        await (await import('@/lib/liekan/upstream/ai-lifecycle')).clearAiWebsiteInTransaction(
-          tx,
-          websiteId,
-        );
-        await deleteWebsiteDependentData(tx, websiteId);
-        await tx.report.deleteMany({ where: { websiteId } });
-        await tx.segment.deleteMany({ where: { websiteId } });
-        await tx.annotation.deleteMany({ where: { websiteId } });
-        await tx.share.deleteMany({ where: { entityId: websiteId } });
-        const website = cloudMode
-          ? await tx.website.update({
-              data: { deletedAt: new Date() },
-              where: { id: websiteId },
-            })
-          : await tx.website.delete({ where: { id: websiteId } });
-        await bumpAnalyticsRevision(tx, 'website', websiteId);
-        return website;
-      }),
-  );
+  if (warehouseIntakeEnabled()) {
+    const data = await prisma.client.website.findUnique({ where: { id: websiteId } });
+    await (await import('@/lib/liekan/upstream/warehouse-lifecycle')).deleteWarehouseStatistics(
+      websiteId,
+      'website',
+      identity,
+    );
+    if (cloudMode) await redis.client.del(`website:${websiteId}`);
+    return data;
+  }
+
+  const data = await withWebsiteMutation(async tx => {
+    await (await import('@/lib/liekan/upstream/server')).lockWritableWebsite(
+      tx,
+      websiteId,
+      identity,
+    );
+    await purgeDeleteFacts(tx, websiteId, cloudMode);
+    await (await import('@/lib/liekan/upstream/lifecycle')).stopWebsiteSources(tx, websiteId, true);
+    await (await import('@/lib/liekan/upstream/ai-lifecycle')).clearAiWebsiteInTransaction(
+      tx,
+      websiteId,
+    );
+    await deleteWebsiteDependentData(tx, websiteId);
+    await tx.report.deleteMany({ where: { websiteId } });
+    await tx.segment.deleteMany({ where: { websiteId } });
+    await tx.annotation.deleteMany({ where: { websiteId } });
+    await tx.share.deleteMany({ where: { entityId: websiteId } });
+    const website = cloudMode
+      ? await tx.website.update({ data: { deletedAt: new Date() }, where: { id: websiteId } })
+      : await tx.website.delete({ where: { id: websiteId } });
+    await bumpAnalyticsRevision(tx, 'website', websiteId);
+    return website;
+  });
   invalidateWebsiteAnalytics(websiteId);
   if (cloudMode) await redis.client.del(`website:${websiteId}`);
   return data;

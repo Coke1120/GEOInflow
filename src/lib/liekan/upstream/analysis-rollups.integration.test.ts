@@ -1,11 +1,15 @@
-import { withinQuerySnapshot } from './query-snapshot';
 // @vitest-environment node
 import { createHash, randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HISTORY_REPAIR_ENGINE } from '../contracts/history-repair';
+import { CRAWLER_POPULATION_VERSION } from '../rules/population';
 import type { AnalysisBuildDto, AnalysisLogInput } from './analysis-rollups-model';
+import { ANALYSIS_ROLLUP_VERSION } from './analysis-rollups-model';
 import { staticRequestExtensionPattern } from './log-content-boundary';
+import { getQuerySnapshot, withinQuerySnapshot } from './query-snapshot';
+import { TRAFFIC_POLICY_VERSION } from './traffic-query';
+
 let api: typeof import('./analysis-rollups');
 let db: typeof import('./analysis-rollups-db');
 let prisma: typeof import('@/lib/prisma').default;
@@ -209,6 +213,277 @@ describe.skipIf(!enabled)('exact rollups in an owned isolated PostgreSQL schema'
       site,
     );
   });
+  it('preserves the existing five-minute trend labels through a historical midnight fold', async () => {
+    await log('2009-11-01T03:00:30Z');
+    await log('2009-11-01T03:01:30Z');
+    const rows = await api.readAnalysisLogSeries({
+      ...input(),
+      startDate: new Date('2009-11-01T03:00Z'),
+      endDate: new Date('2009-11-01T04:00Z'),
+      timezone: 'America/Goose_Bay',
+      grain: 'day',
+    });
+    expect(rows).toEqual([
+      { day: '2009-11-01', bot: 'GPTBot', type: '训练', count: 2, aiRequests: 2 },
+    ]);
+  });
+  it('keeps crawler context exact across raw gaps, covered visits and late identity corrections', async () => {
+    await event('2026-01-01T00:01:00Z');
+    await event('2026-01-01T00:10:00Z', { type: 2 });
+    await event('2026-01-01T01:20:00Z', { visit: randomUUID() });
+    const changed = await event('2026-01-01T01:30:00Z');
+    const missing = await event('2026-01-01T01:31:00Z');
+    await execute(
+      'UPDATE liekan_event_environment SET identity_available=false WHERE event_id=$1::uuid',
+      missing,
+    );
+    await event('2026-01-01T01:40:00Z', { type: 5 });
+    const { getHumanFacts } = await import('./analytics');
+    const { reportSnapshot } = await import('./server');
+    const ranges = [
+      [from, new Date(+from + 7200000)],
+      [new Date(+from + 1234567), new Date(+from + 6543210)],
+      [from, new Date('2026-01-01T01:30:00Z')],
+    ];
+    const verify = async () => {
+      for (const [starts, ends] of ranges) {
+        const expected = await reportSnapshot(() =>
+          getHumanFacts(site, starts, ends, 'Asia/Shanghai', ['daily']),
+        );
+        const actual = await reportSnapshot(() =>
+          getHumanFacts(site, starts, ends, 'Asia/Shanghai', ['daily'], undefined, {
+            crawlerContext: true,
+          }),
+        );
+        expect(actual.totals).toEqual(expected.totals);
+        expect(actual.population).toEqual(expected.population);
+        expect(actual.daily.map(row => row.day)).toEqual(expected.daily.map(row => row.day));
+      }
+    };
+    await verify();
+    await finish(await build(from, new Date(+from + 3600000)));
+    await verify();
+    await finish(await build(from, new Date(+from + 7200000)));
+    await verify();
+    await execute(
+      'UPDATE liekan_event_environment SET identity_available=false WHERE event_id=$1::uuid',
+      changed,
+    );
+    await verify();
+  });
+  it.each([
+    ['Asia/Kolkata', '2026-01-01T18:40:00Z'],
+    ['Asia/Kathmandu', '2026-01-01T18:20:00Z'],
+    ['Australia/Lord_Howe', '2026-06-01T13:40:00Z'],
+    ['America/Goose_Bay', '2009-11-01T03:10:00Z'],
+  ])('keeps crawler local date labels across covered UTC hours in %s', async (timezone, at) => {
+    await event(at);
+    const hour = new Date(Math.floor(+new Date(at) / 3600000) * 3600000);
+    const starts = new Date(+hour - 86400000),
+      ends = new Date(+hour + 86400000);
+    const { getHumanFacts } = await import('./analytics');
+    const { reportSnapshot } = await import('./server');
+    const expected = await reportSnapshot(() =>
+      getHumanFacts(site, starts, ends, timezone, ['daily']),
+    );
+    await finish(
+      await api.createAnalysisBuild(site, actor, {
+        startDate: hour,
+        endDate: new Date(+hour + 3600000),
+        timezone,
+        locale: 'zh-CN',
+        requestId: randomUUID(),
+      }),
+    );
+    const actual = await reportSnapshot(() =>
+      getHumanFacts(site, starts, ends, timezone, ['daily'], undefined, { crawlerContext: true }),
+    );
+    expect(actual.totals).toEqual(expected.totals);
+    expect(actual.daily.map(row => row.day)).toEqual(expected.daily.map(row => row.day));
+  });
+  it('shares crawler context with exact content preference page facts', async () => {
+    await event('2026-01-01T00:01:00Z');
+    await event('2026-01-01T00:02:00Z');
+    await event('2026-01-01T01:03:00Z', { type: 2 });
+    const { getHumanFacts } = await import('./analytics');
+    const { reportSnapshot } = await import('./server');
+    const expected = await reportSnapshot(() =>
+      getHumanFacts(site, from, until, 'Asia/Shanghai', ['pages']),
+    );
+    const factual: string[] = [];
+    const actual = await reportSnapshot(() => {
+      const snapshot = getQuerySnapshot();
+      return withinQuerySnapshot(
+        {
+          $executeRawUnsafe: (sql, ...values) => snapshot.$executeRawUnsafe(sql, ...values),
+          $queryRawUnsafe: async (sql, ...values) => {
+            const rows = (await snapshot.$queryRawUnsafe(sql, ...values)) as any[];
+            if (
+              rows[0] &&
+              ['facts', 'pageviews', 'qualifiedVisitors'].some(key => Object.hasOwn(rows[0], key))
+            )
+              factual.push(sql);
+            return rows;
+          },
+        },
+        () =>
+          getHumanFacts(site, from, until, 'Asia/Shanghai', ['pages'], undefined, {
+            crawlerContext: true,
+          }),
+      );
+    });
+    expect(actual.pages).toEqual(expected.pages);
+    expect(actual.totals).toEqual(expected.totals);
+    expect(actual.population).toEqual(expected.population);
+    expect(factual).toHaveLength(2);
+  });
+  it('reads crawler date labels, real totals and population in one factual statement', async () => {
+    await event('2026-01-01T00:01:00Z');
+    await event('2026-01-02T00:02:00Z', { visit: randomUUID() });
+    const unknown = await event('2026-01-02T00:03:00Z');
+    await execute(
+      'UPDATE liekan_event_environment SET identity_available=false WHERE event_id=$1::uuid',
+      unknown,
+    );
+    const { getHumanFacts } = await import('./analytics');
+    const { reportSnapshot } = await import('./server');
+    const expected = await reportSnapshot(() =>
+      getHumanFacts(site, from, until, 'Asia/Shanghai', ['daily']),
+    );
+    const factual: string[] = [];
+    const actual = await reportSnapshot(() => {
+      const snapshot = getQuerySnapshot();
+      return withinQuerySnapshot(
+        {
+          $executeRawUnsafe: (sql, ...values) => snapshot.$executeRawUnsafe(sql, ...values),
+          $queryRawUnsafe: async (sql, ...values) => {
+            const rows = (await snapshot.$queryRawUnsafe(sql, ...values)) as any[];
+            if (
+              rows[0] &&
+              ['facts', 'pageviews', 'qualifiedVisitors'].some(key => Object.hasOwn(rows[0], key))
+            )
+              factual.push(sql);
+            return rows;
+          },
+        },
+        () =>
+          Reflect.apply(getHumanFacts, undefined, [
+            site,
+            from,
+            until,
+            'Asia/Shanghai',
+            ['daily'],
+            undefined,
+            { crawlerContext: true },
+          ]),
+      );
+    });
+    expect(actual.totals).toEqual(expected.totals);
+    expect(actual.daily.map(row => row.day)).toEqual(expected.daily.map(row => row.day));
+    expect(actual.population.identity).toMatchObject({
+      eligiblePV: 3,
+      qualifiedPV: 2,
+      status: 'partial',
+    });
+    expect(factual.length).toBeGreaterThan(0);
+    expect(factual).toHaveLength(1);
+  });
+  it('recovers a capacity-limited automatic unit after space returns without replacing its receipt', async () => {
+    const start = new Date(Math.floor((Date.now() - 7200000) / 3600000) * 3600000);
+    await log(new Date(+start + 60000).toISOString());
+    await api.reconcileAnalysisRollups();
+    const [unit] = await q<{ id: string }[]>(
+      "SELECT id FROM liekan_analysis_build WHERE website_id=$1::uuid AND actor_id IS NULL AND request_hash='live' ORDER BY range_start DESC LIMIT 1",
+      site,
+    );
+    expect(unit).toBeDefined();
+    await execute(
+      "UPDATE liekan_analysis_build SET status='capacity_limited',error_code='analysis-capacity-limited',attempts=1,next_attempt_at=clock_timestamp()-interval '1 second' WHERE id=$1::uuid",
+      unit.id,
+    );
+    await execute(
+      'UPDATE liekan_analysis_site SET derived_bytes=$2::bigint WHERE website_id=$1::uuid',
+      site,
+      String(api.ANALYSIS_SITE_LIMIT),
+    );
+    await api.reconcileAnalysisRollups();
+    expect(
+      (await q('SELECT status FROM liekan_analysis_build WHERE id=$1::uuid', unit.id))[0].status,
+    ).toBe('capacity_limited');
+    await execute(
+      'UPDATE liekan_analysis_site SET derived_bytes=0 WHERE website_id=$1::uuid',
+      site,
+    );
+    await api.reconcileAnalysisRollups();
+    expect(
+      (
+        await q(
+          'SELECT status,attempts,error_code FROM liekan_analysis_build WHERE id=$1::uuid',
+          unit.id,
+        )
+      )[0],
+    ).toMatchObject({ status: 'queued', attempts: 0, error_code: null });
+    expect(
+      (
+        await q(
+          "SELECT count(*)::int AS n FROM liekan_analysis_build WHERE website_id=$1::uuid AND request_hash='live' AND range_start=$2",
+          site,
+          start,
+        )
+      )[0].n,
+    ).toBe(1);
+    await finish({ id: unit.id } as AnalysisBuildDto);
+  });
+  it('restores recent uncovered capacity work ahead of an old discovery cursor and skips covered receipts', async () => {
+    const start = new Date(Math.floor((Date.now() - 6 * 3600000) / 3600000) * 3600000);
+    await log(new Date(+start + 60000).toISOString());
+    const recent = randomUUID(),
+      covered = randomUUID(),
+      old = randomUUID();
+    await execute(
+      `INSERT INTO liekan_analysis_manifest(website_id,epoch,family,bucket,bucket_end,generation,fingerprint,versions,row_count,path_complete)
+      SELECT $1::uuid,1,'log',at,at+interval '5 minutes',gen_random_uuid(),liekan_analysis_fingerprint($1::uuid,1,'log',at,at+interval '5 minutes'),
+       liekan_analysis_versions($1::uuid,$3,$4,$5),0,true
+      FROM (SELECT $2::timestamptz+interval '2 hours'+n*interval '5 minutes' AS at FROM generate_series(0,31) n) leaves`,
+      site,
+      start,
+      ANALYSIS_ROLLUP_VERSION,
+      TRAFFIC_POLICY_VERSION,
+      CRAWLER_POPULATION_VERSION,
+    );
+    for (const [id, at, status] of [
+      [recent, start, 'capacity_limited'],
+      [covered, new Date(+start + 7200000), 'capacity_limited'],
+      [old, from, 'queued'],
+    ] as const) {
+      await execute(
+        `INSERT INTO liekan_analysis_build(id,website_id,epoch,family,unit_seconds,range_start,range_end,timezone,locale,request_id,request_hash,status,work_total,error_code)
+       VALUES($1::uuid,$2::uuid,1,'log',300,$3,$4,'UTC','zh-CN',$1::uuid,'live',$5,1,'analysis-capacity-limited')`,
+        id,
+        site,
+        at,
+        new Date(+at + 300000),
+        status,
+      );
+    }
+    await execute(
+      `UPDATE liekan_analysis_site SET discovery_cursors='{"finite-log":"2026-02-01T00:00:00.000Z","stale-log":"2026-02-01T00:00:00.000Z"}'::jsonb WHERE website_id=$1::uuid`,
+      site,
+    );
+    await api.reconcileAnalysisRollups();
+    expect(
+      (await q('SELECT status,checkpoint FROM liekan_analysis_build WHERE id=$1::uuid', recent))[0],
+    ).toEqual({ status: 'queued', checkpoint: {} });
+    expect(
+      (await q('SELECT status FROM liekan_analysis_build WHERE id=$1::uuid', covered))[0].status,
+    ).toBe('capacity_limited');
+    const { processAnalysisBuild } = await import('./analysis-build-queue');
+    const result = await processAnalysisBuild('', 'incremental', { shouldStop: () => false });
+    expect(result.completedUnits).toBeGreaterThan(0);
+    expect(
+      (await q('SELECT status FROM liekan_analysis_build WHERE id=$1::uuid', recent))[0].status,
+    ).toBe('completed');
+  });
   it('starts trusted sites live with uncovered history and explicit unsupported-filter fallbacks', async () => {
     const status = await api.getAnalysisStatus(site, actor);
     expect(status.mode).toBe('live');
@@ -236,6 +511,174 @@ describe.skipIf(!enabled)('exact rollups in an owned isolated PostgreSQL schema'
     ).toBeNull();
     expect(await api.readAnalysisLogRollup(input({ filters: { search: 'secret' } }))).toBeNull();
     await expect(api.getAnalysisStatus(site, other)).rejects.toMatchObject({ status: 403 });
+  });
+  it.each([
+    ['failed', 'management'],
+    ['capacity_limited', 'management'],
+    ['failed', 'reconciliation'],
+    ['capacity_limited', 'reconciliation'],
+  ])(
+    'releases an unreachable %s checkpoint after an epoch change through %s',
+    async (status, transition) => {
+      const { previewGenerations, collectGenerationBatch } = await import(
+        './storage-generation-gc'
+      );
+      const { lockWritableWebsite } = await import('./server');
+      await log('2026-01-01T00:01:00Z');
+      await finish(await build(from, new Date(+from + 3600000)));
+      const before = withoutCoverage(await api.readAnalysisLogRollup(input()));
+      const interrupted = await build(from, new Date(+from + 3600000));
+      const generation = randomUUID();
+      await execute(
+        "INSERT INTO liekan_analysis_generation(website_id,generation,estimated_bytes,updated_at) VALUES($1::uuid,$2::uuid,17,'2026-01-01')",
+        site,
+        generation,
+      );
+      await execute(
+        'UPDATE liekan_analysis_site SET derived_bytes=derived_bytes+17 WHERE website_id=$1::uuid',
+        site,
+      );
+      await execute(
+        "UPDATE liekan_analysis_build SET status=$2,checkpoint=checkpoint||jsonb_build_object('generation',$3::text) WHERE id=$1::uuid",
+        interrupted.id,
+        status,
+        generation,
+      );
+      const cutoff = new Date(Date.now() + 3600000);
+      expect(
+        (await db.analysisTransaction(tx => previewGenerations(tx, site, cutoff))).candidateCount,
+      ).toBe(0);
+      if (transition === 'management') {
+        await api.actionAnalysisBuild(site, actor, { action: 'disable', requestId: randomUUID() });
+      } else {
+        await execute(
+          "UPDATE liekan_analysis_site SET mode='disabled',epoch=epoch+1 WHERE website_id=$1::uuid",
+          site,
+        );
+        await api.reconcileAnalysisRollups();
+      }
+      expect(
+        (await q('SELECT status FROM liekan_analysis_build WHERE id=$1::uuid', interrupted.id))[0]
+          .status,
+      ).toBe('invalidated');
+      await api.actionAnalysisBuild(site, actor, { action: 'enable', requestId: randomUUID() });
+      const collected = await db.analysisTransaction(async tx => {
+        await lockWritableWebsite(tx, site, actor);
+        await tx.$queryRawUnsafe(
+          'SELECT website_id FROM liekan_analysis_site WHERE website_id=$1::uuid FOR UPDATE',
+          site,
+        );
+        return collectGenerationBatch(tx, site, cutoff);
+      });
+      expect(collected.generationsDeleted).toBe(1);
+      expect(
+        await q(
+          'SELECT generation FROM liekan_analysis_generation WHERE website_id=$1::uuid AND generation=$2::uuid',
+          site,
+          generation,
+        ),
+      ).toHaveLength(0);
+      expect(
+        (
+          await q(
+            'SELECT count(*)::int AS n FROM liekan_analysis_manifest WHERE website_id=$1::uuid',
+            site,
+          )
+        )[0].n,
+      ).toBeGreaterThan(0);
+      expect(withoutCoverage(await api.readAnalysisLogRollup(input()))).toEqual(before);
+    },
+  );
+  it('indexes disjoint uncovered gaps without scanning the covered middle', async () => {
+    await log('2026-01-01T00:03:00Z');
+    await log('2026-01-01T00:08:00Z');
+    const window = {
+      ...input(),
+      startDate: new Date('2025-12-31T00:00Z'),
+      endDate: new Date('2026-01-02T00:00Z'),
+      grain: 'hour' as const,
+    };
+    const raw = await api.readAnalysisLogSeries(window);
+    await finish(await shortLogBuild(from, new Date(+from + 3600000)));
+    const rawScans: any[] = [];
+    const actual = await db.analysisTransaction(async tx => {
+      await tx.$executeRawUnsafe('SET LOCAL enable_seqscan=off');
+      return withinQuerySnapshot(
+        new Proxy(tx, {
+          get(target, key) {
+            if (key !== '$queryRawUnsafe') return Reflect.get(target, key);
+            return async (statement: string, ...values: unknown[]) => {
+              if (statement.includes('reporting_bounds AS MATERIALIZED')) {
+                const [row] = await target.$queryRawUnsafe<any[]>(
+                  `EXPLAIN(ANALYZE,FORMAT JSON) ${statement}`,
+                  ...values,
+                );
+                const visit = (node: any) => {
+                  if (node['Relation Name'] === 'liekan_log') rawScans.push(node);
+                  for (const child of node.Plans || []) visit(child);
+                };
+                visit(row['QUERY PLAN'][0].Plan);
+              }
+              return target.$queryRawUnsafe(statement, ...values);
+            };
+          },
+        }),
+        () => api.readAnalysisLogSeries(window),
+      );
+    });
+    expect(actual).toEqual(raw);
+    expect(actual.reduce((sum, row) => sum + row.count, 0)).toBe(2);
+    expect(rawScans.length).toBeGreaterThan(0);
+    expect(rawScans.every(node => !node['Actual Rows'] && !node['Rows Removed by Filter'])).toBe(
+      true,
+    );
+  });
+  it('preserves cursor versions and prior-period form metrics across covered and raw populations', async () => {
+    const first = await log('2026-01-01T00:03:00Z');
+    const second = await log('2026-01-01T01:03:00Z', { verification: 'verified_dns' });
+    const excluded = await log('2026-01-01T01:04:00Z', { selfCheck: true });
+    for (const [id, version] of [
+      [first, 'rules-a'],
+      [second, 'rules-z'],
+      [excluded, 'excluded'],
+    ])
+      await execute(
+        `INSERT INTO liekan_crawler_evidence(website_id,log_id,classification_version) VALUES($1::uuid,$2,$3)`,
+        site,
+        id,
+        version,
+      );
+    await log('2026-01-01T01:05:00Z', { ai: null, state: null });
+    const { getLogFacts } = await import('./logs');
+    const read = () =>
+      getLogFacts(
+        site,
+        new Date('2026-01-01T01:00Z'),
+        new Date('2026-01-01T02:00Z'),
+        'UTC',
+        1,
+        '',
+        '',
+        '',
+        'after',
+        ['summary', 'bots', 'previousBots', 'recent'],
+        { crawlerIdentityScope: 'all', crawlerMetricsVersion: 1, resource: 'ai/bots' },
+      );
+    const raw = await read();
+    await finish(await shortLogBuild(from, new Date(+from + 7200000)));
+    expect(await read()).toEqual(raw);
+    expect(
+      (await api.readAnalysisLogRollup(input({ fields: ['classificationSet'] }))).classificationSet,
+    ).toBe('rules-a,rules-z');
+    expect(
+      (
+        await api.readAnalysisLogRollup(
+          input({ fields: ['classificationSet'], crawlerIdentityScope: 'verified_range' }),
+        )
+      ).classificationSet,
+    ).toBe('rules-a');
+    expect(raw.previousBots[0].requests).toBe(1);
+    expect(raw.recent).toHaveLength(2);
   });
   it('matches exact raw log populations, encoded paths and all verification scopes', async () => {
     await log('2026-01-01T00:03:00Z');
@@ -300,6 +743,68 @@ describe.skipIf(!enabled)('exact rollups in an owned isolated PostgreSQL schema'
       (await api.readAnalysisLogRollup(input({ crawlerIdentityScope: 'verified_range' }))).summary
         .requests,
     ).toBe(2);
+  });
+  it('keeps compact numeric counts exact across raw gaps, coverage, late input and endpoint semantics', async () => {
+    await log('2026-01-01T00:03:00Z');
+    await log('2026-01-01T00:08:00Z', { verification: 'verified_dns', status: 500 });
+    await log('2026-01-02T00:03:00Z', {
+      ai: null,
+      state: 'unknown',
+      bot: '其他',
+      verification: 'unverified',
+    });
+    await log('2026-01-01T01:00:00Z', { selfCheck: true, status: 503 });
+    await log('2026-01-03T00:00:00Z');
+    const read = (extra: Partial<AnalysisLogInput> = {}) =>
+      api.readAnalysisLogRollup(input({ ...extra, fields: ['counts'] }));
+    const expected = {
+      requests: 3,
+      ai: 3,
+      abnormal: 1,
+      legacyRequests: 1,
+      unclassifiedRequests: 1,
+      classifications: ['legacy'],
+    };
+    expect((await read()).counts).toEqual(expected);
+    expect((await read({ crawlerMetricsVersion: undefined })).counts).toMatchObject({
+      requests: 5,
+      abnormal: 2,
+    });
+    await finish(await shortLogBuild(from, new Date('2026-01-01T00:10:00Z')));
+    const partial = await read();
+    expect(partial.counts).toEqual(expected);
+    expect(partial.coverage.manifests).toBeGreaterThan(0);
+    expect(partial.coverage.rawFallback).toBe(true);
+    expect((await read({ crawlerIdentityScope: 'verified_identity' })).counts).toMatchObject({
+      requests: 2,
+      abnormal: 1,
+    });
+    expect((await read({ crawlerIdentityScope: 'verified_range' })).counts).toMatchObject({
+      requests: 1,
+      abnormal: 0,
+    });
+    await log('2026-01-01T00:04:00Z', {
+      ai: false,
+      status: 404,
+      state: 'unknown',
+      bot: '其他',
+      verification: 'unverified',
+    });
+    expect((await read()).counts).toEqual({
+      ...expected,
+      requests: 4,
+      abnormal: 2,
+      unclassifiedRequests: 2,
+    });
+    expect(
+      (
+        await read({
+          startDate: new Date('2026-01-01T00:03:00.001Z'),
+          endDate: new Date('2026-01-01T00:08:00Z'),
+        })
+      ).counts,
+    ).toMatchObject({ requests: 1, ai: 0, abnormal: 1, unclassifiedRequests: 1 });
+    expect(await read({ filters: { botProductForm: 'workbench' } })).toBeNull();
   });
   it('keeps today static errors, case/path/query boundaries and import time exact through partial v4 coverage', async () => {
     const end = new Date('2026-01-01T00:15:00.123Z');
@@ -790,11 +1295,15 @@ describe.skipIf(!enabled)('exact rollups in an owned isolated PostgreSQL schema'
     expect(oldWindow.coverage.rawFallback).toBe(false);
   });
   it('bounds reporting joins and archived identity expansion after source eligibility without changing repaired facts', async () => {
+    const legacyLogDimensionsSql =
+      db.analysisLogDimensionsSql(`(SELECT identity->>'productForm' FROM liekan_crawler_registry_version v
+   CROSS JOIN LATERAL jsonb_array_elements(v.payload->'identities') identity
+   WHERE v.version=l.reporting_catalog_version AND identity->>'id'=l.reporting_crawler_id LIMIT 1)`);
     try {
       expect(
         createHash('sha256')
           .update(
-            db.logDimensionsSql.replace(
+            legacyLogDimensionsSql.replace(
               ` 'staticResource',l.path ~* '${staticRequestExtensionPattern}',\n`,
               '',
             ),
@@ -890,7 +1399,7 @@ describe.skipIf(!enabled)('exact rollups in an owned isolated PostgreSQL schema'
       );
       const end = new Date('2026-01-01T01:00Z');
       const oracle = await q(
-        `SELECT * FROM(SELECT ${db.logDimensionsSql} AS dimensions,count(*)::text AS requests,min(l.created_at) AS first_at,max(l.created_at) AS last_at
+        `SELECT * FROM(SELECT ${legacyLogDimensionsSql} AS dimensions,count(*)::text AS requests,min(l.created_at) AS first_at,max(l.created_at) AS last_at
        FROM liekan_reporting_log l WHERE l.website_id=$1::uuid AND l.created_at>=$2 AND l.created_at<$3 GROUP BY 1) oracle ORDER BY dimensions::text`,
         site,
         from,
@@ -1029,7 +1538,7 @@ describe.skipIf(!enabled)('exact rollups in an owned isolated PostgreSQL schema'
     await execute(
       'UPDATE liekan_analysis_site SET derived_bytes=$2::bigint WHERE website_id=$1::uuid',
       site,
-      String(api.getAnalysisSiteLimit()),
+      String(api.ANALYSIS_SITE_LIMIT),
     );
     await api.runOneAnalysisWorkUnit(task.id);
     const [limited] = await q<{ status: string }[]>(
@@ -1053,7 +1562,7 @@ describe.skipIf(!enabled)('exact rollups in an owned isolated PostgreSQL schema'
     expect(empty.summary.requests).toBe(0);
     expect(empty.coverage.manifests).toBe(0);
   });
-  it('meters only new marker rows and reclaims obsolete epochs after seven idle days', async () => {
+  it('meters new marker rows and preserves published epoch references while pruning obsolete markers', async () => {
     const id = await log('2026-01-01T00:01:00Z');
     const [before] = await q<{ bytes: string }[]>(
       'SELECT sum(bytes)::text AS bytes FROM liekan_analysis_meter WHERE website_id=$1::uuid',
@@ -1079,7 +1588,8 @@ describe.skipIf(!enabled)('exact rollups in an owned isolated PostgreSQL schema'
       (SELECT count(*) FROM liekan_analysis_manifest m JOIN liekan_analysis_site s USING(website_id) WHERE m.website_id=$1::uuid AND m.epoch<>s.epoch) AS manifests`,
       site,
     );
-    expect(obsolete).toEqual({ dirty: 0n, manifests: 0n });
+    expect(obsolete.dirty).toBe(0n);
+    expect(obsolete.manifests).toBeGreaterThan(0n);
     expect((await api.readAnalysisLogRollup(input())).summary.requests).toBe(1);
   });
   it('matches native SQL for missing session metadata and raw city aliases', async () => {

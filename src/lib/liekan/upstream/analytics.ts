@@ -1,6 +1,8 @@
 import { applyHumanFactsPopulation } from '../contracts/population-results';
 import { identityUsable, unavailableFields } from '../contracts/browser-population';
-import { readBrowserPopulation } from './browser-population';
+import { applyNativePopulation, readBrowserPopulation } from './browser-population';
+import { readAnalysisVisitContext } from './analysis-rollups';
+import { noteBrowserPopulation } from './cache-context';
 import { nativeSnapshot } from './native-snapshot';
 import { funnelParametersSchema } from '@/lib/analytics-schema';
 import { getPostgresCountrySQL, getPostgresRegionSQL } from '@/lib/country';
@@ -8,11 +10,12 @@ import { getFunnel } from '@/queries/sql';
 import { classifyEntrySource, classifyEntrySourceForDisplay } from '../contracts/sources';
 import { humanTotals, query, LiekanError } from './server';
 import { readBrowserDetailFacts } from './browser-detail-facts';
+import { warehouseEnabled } from '../warehouse/runtime';
 import { boundedBrowserEventsSql } from './bounded-browser-events';
 
 export { classifyEntrySource } from '../contracts/sources';
 
-function sourceFacts(rows: any[]) {
+export function sourceFacts(rows: any[]) {
   const grouped = new Map<string, any>();
   for (const row of rows) {
     const attribution = classifyEntrySourceForDisplay(row);
@@ -60,27 +63,28 @@ function sourceFacts(rows: any[]) {
 export function humanVisitsSql(
   keywords = false,
   dimensions = true,
-  projection?: { geography: boolean; environment: boolean },
+  projection?: { geography: boolean; environment: boolean; entry?: boolean },
 ) {
   const geography = dimensions && (projection?.geography ?? true);
   const environment = dimensions && (projection?.environment ?? true);
+  const entry = keywords || projection?.entry !== false;
   return `WITH ${boundedBrowserEventsSql(
     'e.website_id=$1::uuid AND e.created_at BETWEEN $2::timestamptz AND $3::timestamptz AND e.event_type != 5 AND $4::text IS NOT NULL',
-    { geography, environment, entryBefore: '$3::timestamptz' },
+    { geography, environment, ...(entry ? { entryBefore: '$3::timestamptz' } : {}) },
   )}, events AS MATERIALIZED (SELECT e.*${geography ? ',e.liekan_country AS country,e.liekan_region AS region,e.liekan_city AS city' : ''}${environment ? ',e.liekan_browser AS browser,e.liekan_os AS os,e.liekan_device AS device' : ''} FROM bounded_events e),
 ${geography ? 'visit_geography AS (SELECT DISTINCT ON (visit_id,session_id) visit_id,session_id,country,region,city FROM events WHERE event_type NOT IN(2,5) ORDER BY visit_id,session_id,created_at,event_id),\n' : ''}visit_totals AS (SELECT visit_id,session_id,count(*) FILTER(WHERE event_type NOT IN(2,5))::int AS pv,
   bool_or(event_type=2)::int AS custom, min(created_at) FILTER(WHERE event_type NOT IN(2,5)) AS started,
   extract(epoch FROM max(created_at) FILTER(WHERE event_type NOT IN(2,5))-min(created_at) FILTER(WHERE event_type NOT IN(2,5)))::float AS duration${environment ? ',\n  max(browser) AS browser,max(os) AS os,max(device) AS device' : ''}
   FROM events GROUP BY visit_id,session_id HAVING count(*) FILTER(WHERE event_type NOT IN(2,5))>0),
-visits AS (SELECT v.*${geography ? ',geography.country,geography.region,geography.city' : ''},entry.referrer_domain AS referrer,entry.utm_source AS "utmSource",entry.utm_medium AS "utmMedium",entry.utm_campaign AS "utmCampaign"${keywords ? ' ,entry.referrer_path AS "referrerPath",entry.referrer_query AS "referrerQuery",entry.utm_term AS "utmTerm"' : ''}
-  FROM visit_totals v${geography ? ' JOIN visit_geography geography USING(visit_id,session_id)' : ''} LEFT JOIN bounded_entry entry ON entry.website_id=$1::uuid AND entry.visit_id=v.visit_id AND entry.session_id=v.session_id),
+visits AS (SELECT v.*${geography ? ',geography.country,geography.region,geography.city' : ''}${entry ? ',entry.referrer_domain AS referrer,entry.utm_source AS "utmSource",entry.utm_medium AS "utmMedium",entry.utm_campaign AS "utmCampaign"' : ''}${keywords ? ' ,entry.referrer_path AS "referrerPath",entry.referrer_query AS "referrerQuery",entry.utm_term AS "utmTerm"' : ''}
+  FROM visit_totals v${geography ? ' JOIN visit_geography geography USING(visit_id,session_id)' : ''}${entry ? ' LEFT JOIN bounded_entry entry ON entry.website_id=$1::uuid AND entry.visit_id=v.visit_id AND entry.session_id=v.session_id' : ''}),
 definitions AS (SELECT report_id,name,parameters FROM report WHERE website_id=$1::uuid AND type='goal'),
 matches AS (SELECT DISTINCT d.report_id,e.event_id,e.created_at,e.visit_id,e.session_id FROM definitions d JOIN events e ON
   ((d.parameters->>'type'='path' AND e.event_type=1 AND CASE WHEN (left(d.parameters->>'value',1)='*' OR right(d.parameters->>'value',1)='*') THEN e.url_path LIKE regexp_replace(regexp_replace(d.parameters->>'value','^[*]','%'),'[*]$','%') ELSE e.url_path=d.parameters->>'value' END) OR
    (d.parameters->>'type'!='path' AND e.event_type=2 AND CASE WHEN (left(d.parameters->>'value',1)='*' OR right(d.parameters->>'value',1)='*') THEN e.event_name LIKE regexp_replace(regexp_replace(d.parameters->>'value','^[*]','%'),'[*]$','%') ELSE e.event_name=d.parameters->>'value' END))),
 converted AS (SELECT DISTINCT visit_id,session_id FROM matches)`;
 }
-const cte = humanVisitsSql();
+const countProjection = { geography: false, environment: false, entry: false };
 
 export const visitMetrics = `count(*)::int AS sessions, sum(v.pv)::int AS pv,
   avg(v.duration)::float AS duration, count(*) FILTER(WHERE v.pv=1 AND v.custom=0)::int AS bounces,
@@ -168,13 +172,17 @@ export async function getHumanFacts(
   timezone: string,
   fields?: readonly HumanFact[],
   geographyReadLimit?: { rows: number; bytes: number },
+  projection?: { crawlerContext?: boolean; totals?: Awaited<ReturnType<typeof humanTotals>> },
 ) {
   const args: unknown[] = [id, start, end, timezone];
   const selected = new Set(fields);
   const needs = (field: HumanFact) => !fields || selected.has(field);
   const statements: Record<string, string> = {
     daily: humanBinsSql(),
-    geo: ` SELECT ${getPostgresCountrySQL('v.country')} AS country,${getPostgresRegionSQL('v.country', 'v.region')} AS region,v.city,sum(v.duration)::float AS "durationTotal",count(v.duration)::int AS "durationSamples",${visitMetrics} FROM visits v ${convertedJoin} GROUP BY 1,2,3 ORDER BY sessions DESC,1,2,3`,
+    geo: ` SELECT ${getPostgresCountrySQL('v.country')} AS country,${getPostgresRegionSQL(
+      'v.country',
+      'v.region',
+    )} AS region,v.city,sum(v.duration)::float AS "durationTotal",count(v.duration)::int AS "durationSamples",${visitMetrics} FROM visits v ${convertedJoin} GROUP BY 1,2,3 ORDER BY sessions DESC,1,2,3`,
     sources: ` SELECT v.referrer,v."utmSource",v."utmMedium",v."utmCampaign",${visitMetrics} FROM visits v ${convertedJoin} GROUP BY 1,2,3,4 ORDER BY sessions DESC,1,2,3,4`,
     environment: ` SELECT device,browser,os,count(*)::int AS sessions FROM visits GROUP BY 1,2,3 ORDER BY sessions DESC,1,2,3`,
     pages: `, ordered AS (SELECT *,row_number() OVER(PARTITION BY visit_id,session_id ORDER BY created_at,event_id) AS ordinal,extract(epoch FROM lead(created_at) OVER(PARTITION BY visit_id,session_id ORDER BY created_at,event_id)-created_at)::float AS dwell FROM events WHERE event_type NOT IN(2,5))
@@ -191,24 +199,40 @@ export async function getHumanFacts(
     newVisitors: ` SELECT count(distinct v.session_id)::int AS count FROM visits v JOIN (TABLE session) s ON s.session_id=v.session_id AND s.website_id=$1::uuid WHERE s.created_at BETWEEN $2 AND $3`,
     dailyConversions: ` SELECT to_char(created_at AT TIME ZONE $4,'YYYY-MM-DD') AS day,count(distinct event_id)::int AS count FROM matches GROUP BY 1 ORDER BY 1`,
   };
-  const detail = await readBrowserDetailFacts(
-    id,
-    start,
-    end,
-    timezone,
-    Object.keys(statements).filter(key => needs(key as HumanFact)),
-    { geographyReadLimit },
+  // Crawler pages consume date labels and exact presence; detailed daily metrics retain their own reader.
+  const context =
+    !warehouseEnabled() &&
+    projection?.crawlerContext &&
+    fields &&
+    fields.every(field => field === 'daily' || field === 'pages')
+      ? await readAnalysisVisitContext({ websiteId: id, startDate: start, endDate: end, timezone })
+      : null;
+  if (context) noteBrowserPopulation(id, context.population);
+  const detailFields = Object.keys(statements).filter(
+    key => needs(key as HumanFact) && !(context && key === 'daily'),
   );
+  const detailed = await readBrowserDetailFacts(id, start, end, timezone, detailFields, {
+    geographyReadLimit,
+  });
+  const detail = context
+    ? {
+        ...detailed,
+        ...(selected.has('daily') ? { daily: context.dates.map(day => ({ day })) } : {}),
+      }
+    : detailed;
   const remaining = Object.entries(statements).filter(
     ([key]) => needs(key as HumanFact) && !Object.hasOwn(detail || {}, key),
   );
   // Path projections share one eligible scan with the original date and identity boundaries.
   const currentCte =
     remaining.length && remaining.every(([key]) => key === 'journeys' || key === 'exits')
-      ? `WITH ${boundedBrowserEventsSql('e.website_id=$1::uuid AND e.created_at BETWEEN $2::timestamptz AND $3::timestamptz AND e.event_type != 5 AND $4::text IS NOT NULL')}, events AS MATERIALIZED (SELECT e.event_id,e.session_id,e.visit_id,e.created_at,e.event_type,e.url_path FROM bounded_events e)`
+      ? `WITH ${boundedBrowserEventsSql(
+          'e.website_id=$1::uuid AND e.created_at BETWEEN $2::timestamptz AND $3::timestamptz AND e.event_type != 5 AND $4::text IS NOT NULL',
+        )}, events AS MATERIALIZED (SELECT e.event_id,e.session_id,e.visit_id,e.created_at,e.event_type,e.url_path FROM bounded_events e)`
       : humanVisitsSql(false, true, {
           geography: remaining.some(([key]) => key === 'geo'),
           environment: remaining.some(([key]) => key === 'environment'),
+          entry: remaining.some(([key]) => key === 'sources' || key === 'dailySources'),
         });
   const projections = remaining.map(([key, tail]) => {
     const select = tail.trimStart().startsWith(',') ? 'WITH ' + tail.trimStart().slice(1) : tail;
@@ -220,11 +244,19 @@ export async function getHumanFacts(
   if (geographyReadLimit && needs('geo') && !detail?.geo)
     args.push(geographyReadLimit.rows, geographyReadLimit.bytes);
   const [totals, definitions, current, previousSources, previousGoals] = await Promise.all([
-    humanTotals(id, start, end, timezone),
-    query(
-      "SELECT report_id AS id,name,type,parameters FROM report WHERE website_id=$1::uuid AND type IN('goal','funnel') ORDER BY created_at LIMIT 100",
-      id,
-    ),
+    context
+      ? Promise.resolve(
+          applyNativePopulation([context.totals], 'getWebsiteStats', context.population)[0],
+        )
+      : projection?.totals ?? humanTotals(id, start, end, timezone),
+    warehouseEnabled()
+      ? (await import('./warehouse-report-snapshot'))
+          .warehouseReportMetadata(id)
+          .then(m => m.reports)
+      : query(
+          "SELECT report_id AS id,name,type,parameters FROM report WHERE website_id=$1::uuid AND type IN('goal','funnel') ORDER BY created_at LIMIT 100",
+          id,
+        ),
     projections.length
       ? query(currentCte + ` SELECT jsonb_build_object(${projections.join(',')}) AS facts`, ...args)
       : Promise.resolve([]),
@@ -267,7 +299,7 @@ export async function getHumanFacts(
           ]);
           if (previous) return previous.goals.map(({ id, count }) => ({ id, count }));
           return query(
-            humanVisitsSql(false, false) +
+            humanVisitsSql(false, false, countProjection) +
               ` SELECT report_id AS id,count(distinct event_id)::int AS count FROM matches GROUP BY 1`,
             id,
             previousStart,
@@ -364,10 +396,11 @@ export async function getHumanFacts(
   );
 }
 export async function getHumanConversions(id: string, start: Date, end: Date, timezone: string) {
+  if(warehouseEnabled())return (await import('./warehouse-browser-queries')).warehouseBrowserConversions(id,start,end,timezone);
   return (
     (
       await query(
-        `${cte} SELECT count(distinct event_id)::int AS count FROM matches`,
+        `${humanVisitsSql(false, false, countProjection)} SELECT count(distinct event_id)::int AS count FROM matches`,
         id,
         start,
         end,
@@ -387,15 +420,28 @@ export async function getHumanDays(
     const detail = await readBrowserDetailFacts(id, start, end, timezone, ['daily'], { hour });
     const rows =
       detail?.daily ??
-      (await query(humanVisitsSql(false, false) + humanBinsSql(hour), id, start, end, timezone));
+      (await query(
+        humanVisitsSql(false, false, countProjection) + humanBinsSql(hour),
+        id,
+        start,
+        end,
+        timezone,
+      ));
     const population = await readBrowserPopulation(id, start, end, timezone);
-    return {
-      population,
-      rows: identityUsable(population)
-        ? rows
-        : rows.map(row =>
-            unavailableFields(row, ['uv', 'sessions', 'duration', 'bounces', 'conversions']),
-          ),
-    };
+    return humanDaysWithPopulation(rows, population);
   });
+}
+
+export function humanDaysWithPopulation(
+  rows: any[],
+  population: Awaited<ReturnType<typeof readBrowserPopulation>>,
+) {
+  return {
+    population,
+    rows: identityUsable(population)
+      ? rows
+      : rows.map(row =>
+          unavailableFields(row, ['uv', 'sessions', 'duration', 'bounces', 'conversions']),
+        ),
+  };
 }

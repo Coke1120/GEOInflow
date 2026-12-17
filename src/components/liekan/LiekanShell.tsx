@@ -23,11 +23,14 @@ import { featureNavigationHref, matchFeatureRoute } from './features/routes';
 import { Navigation, useSidebarWidth } from './Navigation';
 import { HistoryRepairNotice } from './features/HistoryRepairNotice';
 import { ProductFooter } from './ProductFooter';
+import { useDashboardBranding } from './DashboardBranding';
 import { WebsiteToolbar } from './WebsiteToolbar';
 import type { LiekanReport } from './types';
+import type { RobotsOverviewRange } from '@/lib/liekan/contracts/robots-overview';
+type ShellWebsite = LiekanReport['website'] & { robotsRange?: RobotsOverviewRange };
 
 const ShellContext = createContext<{
-  setWebsite: (website: LiekanReport['website']) => void;
+  setWebsite: (website: ShellWebsite) => void;
   setBotCount: (count: number) => void;
   websiteActionsTarget: HTMLDivElement;
 }>(null);
@@ -36,14 +39,16 @@ export function LiekanShell({ children, user }: { children: ReactNode; user: Fea
   const i18n = useLiekanI18n();
   const { pathname, websiteId, query } = useNavigation();
   const [width, setWidth] = useSidebarWidth();
-  const [website, setWebsite] = useState<LiekanReport['website']>(null);
+  const [website, setWebsite] = useState<ShellWebsite>(null);
   const [, setBotCount] = useState<number>(null);
   const isGeo = pathname.includes('/geo');
   const route = pathname.includes('/geo')
     ? { page: geoPageFromPath(pathname), websiteId }
     : matchFeatureRoute(pathname, query) || { page: 'websites' };
+  const branding = useDashboardBranding();
   useLiekanPageTitle(
     websiteAnalysisFamily(route)?.label || pageNavigation[route.page]?.title || '网站管理',
+    branding?.branding.name,
   );
   const metadata = useWebsiteQuery(isGeo ? websiteId : undefined, {
     ...featureSiteQuery(user.id, websiteId),
@@ -84,6 +89,8 @@ export function LiekanShell({ children, user }: { children: ReactNode; user: Fea
               <WebsiteToolbar
                 contextRef={setWebsiteContextTarget}
                 actionsRef={setWebsiteActionsTarget}
+                websiteId={site?.id}
+                range={currentWebsite?.robotsRange}
               />
             ) : (
               <div className={localeStyles.standalone}>

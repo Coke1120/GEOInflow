@@ -1,6 +1,6 @@
 # GEOInflow
 
-**English** | [简体中文](README.zh-CN.md)
+**English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
 Self-hosted web and AI crawler analytics for Generative Engine Optimization (GEO).
 
@@ -99,7 +99,23 @@ Log processing retains sources, classifications, and verification evidence. Anal
 
 ## Quick deployment
 
-Start Docker Engine / Docker Desktop and Docker Compose V2, and ensure that image and dependency download sources are reachable. After obtaining the source code, run this command from the project root:
+For a fresh ClickHouse installation, copy `env.example` to `.env` in the repository root, set four independent random secrets, and run the following command. See the [configuration and upgrade guide](docs/warehouse.md#新安装与应用升级).
+
+```sh
+docker compose up -d
+```
+
+To update, run the following in the same directory.
+
+```sh
+git pull --ff-only && docker compose up -d
+```
+
+Compose builds the image from source and runs database migrations in a container before starting the application and workers. Use `docker compose ps` to check their status. For an existing PostgreSQL installation, see the [ClickHouse installation and migration guide](docs/warehouse.md).
+
+### PostgreSQL installation
+
+Start Docker Engine / Docker Desktop, Docker Buildx, and Docker Compose with `build --builder` support. Ensure that image and dependency download sources are reachable. Source builds require at least **6 GiB total Docker memory and 6 GiB currently available**; **8 GiB or more and at least 2 CPUs** are recommended. Deployment caps builds at **1 CPU and 5 GiB memory**, with a half-CPU cap on single-core hosts. Run `sh scripts/liekan-deploy.sh --check` to check resources. See [deployment requirements](docs/deployment.en.md#requirements) for details and runtime capacity. After obtaining the source code, run this command from the project root:
 
 ```sh
 sh scripts/liekan-deploy.sh
@@ -139,6 +155,7 @@ Initial calculations, cache hits, and background updates have different costs. A
 - Browser tracking is cookieless by default. Optional recording, event properties, and business integrations use the data scope configured for each deployment.
 - AI analysis is disabled by default. When enabled, users choose model connections and website materials. See the [AI configuration guide](docs/ai.md) for the data sent to models.
 - GEO Weight is in Beta. It uses qualified AI content access from the most recent 30 complete calendar days, with a documented formula, evidence, and limitations. The [weight guide](docs/geo-weight.md) defines the fixed policy and applicable scope.
+- Optional [ClickHouse historical log analytics](docs/clickhouse-analytics.md) offloads verified historical aggregates while PostgreSQL retains source data and transactional state.
 - GEO extensions, supplemental journeys, complete exports, and analytics acceleration primarily target PostgreSQL. Retained ClickHouse, link, and pixel endpoints follow their existing protocols; support for each GEO extension must be checked separately.
 - Automatic server collection requires public HTTPS, an ingestion secret, and signed installation assets. Cloudflare integration also requires OAuth, permissions, and the relevant provider capabilities.
 - Search impressions, actual rankings, model-answer citations, training inclusion, and article completion rates require additional data. The detailed guides define the observations and scores this project provides.
