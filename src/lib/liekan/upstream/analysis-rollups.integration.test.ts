@@ -1029,7 +1029,7 @@ describe.skipIf(!enabled)('exact rollups in an owned isolated PostgreSQL schema'
     await execute(
       'UPDATE liekan_analysis_site SET derived_bytes=$2::bigint WHERE website_id=$1::uuid',
       site,
-      String(1024 ** 3),
+      String(api.getAnalysisSiteLimit()),
     );
     await api.runOneAnalysisWorkUnit(task.id);
     const [limited] = await q<{ status: string }[]>(
