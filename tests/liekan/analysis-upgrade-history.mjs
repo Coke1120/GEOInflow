@@ -4,8 +4,8 @@ import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';
-import { sqlStatements } from '../../scripts/liekan-sql-statements.mjs';
 import { assertMigrationUpgrade } from '../../scripts/liekan-migration-upgrade-check.mjs';
+import { sqlStatements } from '../../scripts/liekan-sql-statements.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -179,7 +179,7 @@ async function facts(client, schema, ids, history) {
       : []),
   ]) {
     const { rows } = await client.query(
-      `SELECT to_jsonb(t)-'eligible_events' AS value FROM ${quote(schema)}.${quote(table)} t WHERE ${quote(column)}=$1 ORDER BY to_jsonb(t)::text`,
+      `SELECT to_jsonb(t)-'eligible_events'-'gc_started_at' AS value FROM ${quote(schema)}.${quote(table)} t WHERE ${quote(column)}=$1 ORDER BY to_jsonb(t)::text`,
       [id],
     );
     assert.ok(rows.length > 0, `Missing ${history} ${key} fixture`);
@@ -205,10 +205,13 @@ async function populationProof(client, schema, ids, history) {
     assert.equal(rows[0].qualified, history === 'main42');
     assert.equal(rows[1].browser, null);
     assert.equal(rows[1].qualified, false);
-    const qualifiedIds = async () => (await client.query(
-      'SELECT event_id::text FROM liekan_geographic_website_event WHERE website_id=$1 ORDER BY created_at,event_id',
-      [ids.site],
-    )).rows.map(row => row.event_id);
+    const qualifiedIds = async () =>
+      (
+        await client.query(
+          'SELECT event_id::text FROM liekan_geographic_website_event WHERE website_id=$1 ORDER BY created_at,event_id',
+          [ids.site],
+        )
+      ).rows.map(row => row.event_id);
     assert.deepEqual(await qualifiedIds(), history === 'main42' ? [ids.events[0]] : []);
 
     const revision = async () =>
@@ -267,7 +270,7 @@ async function populationProof(client, schema, ids, history) {
       ).rows[0].n,
       32,
     );
-    if (history === 'feature52')
+    if (history === 'feature52') {
       assert.equal(
         (
           await client.query(
@@ -277,6 +280,16 @@ async function populationProof(client, schema, ids, history) {
         ).rows[0].n,
         '0',
       );
+      assert.equal(
+        (
+          await client.query(
+            'SELECT count(*)::int AS n FROM liekan_analysis_generation WHERE website_id=$1 AND gc_started_at IS NOT NULL',
+            [ids.site],
+          )
+        ).rows[0].n,
+        0,
+      );
+    }
     const bindings = (
       await client.query(
         `SELECT proname,proconfig FROM pg_proc WHERE pronamespace=$1::regnamespace

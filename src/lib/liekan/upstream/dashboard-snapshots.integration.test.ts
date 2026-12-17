@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
 import { PgBoss } from 'pg-boss';
+import { Client } from 'pg';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   requestDashboardSnapshot,
@@ -8,6 +10,7 @@ import {
   publishDashboardSnapshot,
   seedDashboardSnapshots,
   pumpDashboardDemand,
+  dashboardReadiness,
 } from './dashboard-snapshots';
 import {
   processAnalysisQuery,
@@ -18,19 +21,31 @@ import {
 } from './analysis-queries';
 import { bootstrapAnalysisHistory } from './analysis-rollups-worker';
 import { analysisCapacity, analysisTransaction } from './analysis-rollups-db';
+import * as rollupDatabase from './analysis-rollups-db';
 import { withPublishedRegistry } from './crawler-registry-context';
 import { withAnalysisPermit } from './analysis-background';
 import { ANALYSIS_QUERY_QUEUE } from './analysis-query-model';
 import { pageReportParts } from '../contracts/page-report';
+import { AnalyticsUnavailable } from './analytics-budget';
+import { dashboardWarmRanges } from './dashboard-snapshot-model';
 
 const warmResources = [
   'overview',
   'human/overview',
+  'logs',
   ...Object.keys(pageReportParts).filter(
     resource => !['overview', 'human/overview', 'logs', 'human/keywords'].includes(resource),
   ),
 ];
 
+const withBlockedLane = (
+  kind: Parameters<typeof withAnalysisPermit>[0],
+  work: () => Promise<unknown>,
+) =>
+  withAnalysisPermit(kind, async () => {
+    if (kind === 'dashboard') await withAnalysisPermit(kind, work);
+    else await work();
+  });
 const enabled = process.env.LIEKAN_ANALYSIS_ROLLUPS_TEST === '1';
 const actor = { id: randomUUID(), role: 'user' };
 const sites: string[] = [];
@@ -100,6 +115,43 @@ async function finish(id: string) {
   );
   expect(row).toEqual({ status: 'ready', error_code: null });
 }
+async function aiLogs(times: number[], path = '/synthetic-ai-snapshot') {
+  const imported = randomUUID();
+  await sql(
+    'INSERT INTO liekan_import(id,website_id,digest,accepted,rejected) VALUES($1::uuid,$2::uuid,$1,$3,0)',
+    imported,
+    site,
+    times.length,
+  );
+  const ids: string[] = [];
+  for (const at of times) {
+    const id = randomUUID();
+    await sql(
+      `INSERT INTO liekan_log(id,website_id,import_id,created_at,path,method,status,bytes,ip_masked,ip_hash,user_agent,location,bot,vendor,bot_type,verification,ai_eligible,recognition_state)
+       VALUES($1,$2::uuid,$3::uuid,$4,$5,'GET',200,0,'','','GPTBot/fixture','','GPTBot','OpenAI','训练','unverified',true,'recognized')`,
+      id,
+      site,
+      imported,
+      new Date(at),
+      path,
+    );
+    ids.push(id);
+  }
+  return ids;
+}
+function aiSnapshotNow() {
+  let now = Math.ceil(Date.now() / 30000) * 30000 + 5000;
+  if (Math.floor(now / 86400000) !== Math.floor((now + 31000) / 86400000)) now += 30000;
+  return now;
+}
+async function expectAiProducerClock(jobId: string, through: number) {
+  const [timing] = await q(
+    `SELECT pending_through,last_read_at,clock_timestamp() AS database_now
+     FROM liekan_dashboard_snapshot WHERE job_id=$1::uuid`,
+    jobId,
+  );
+  expect(+new Date(timing.pending_through), JSON.stringify(timing)).toBe(through);
+}
 describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () => {
   afterEach(() => vi.restoreAllMocks());
   beforeAll(async () => {
@@ -132,7 +184,7 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
       site,
     );
     await sql(
-      'UPDATE liekan_analysis_background_lease SET token=NULL,lease_until=NULL,incremental_waiting_at=NULL,history_waiting_at=NULL,interactive_turns=0 WHERE id',
+      'UPDATE liekan_analysis_background_lease SET token=NULL,lease_until=NULL,incremental_waiting_at=NULL,history_waiting_at=NULL,interactive_turns=0,default_turns=0 WHERE id',
     );
     await event();
   });
@@ -140,6 +192,875 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
     for (const id of sites) await sql('DELETE FROM website WHERE website_id=$1::uuid', id);
     await sql('DELETE FROM "user" WHERE user_id=$1::uuid', actor.id);
   });
+  it('coalesces simultaneous cold dashboard producers across authorized actors', async () => {
+    const readers = [
+      actor,
+      ...Array.from({ length: 4 }, () => ({ id: randomUUID(), role: 'admin' })),
+    ];
+    try {
+      for (const reader of readers.slice(1))
+        await sql(
+          `INSERT INTO "user"(user_id,username,password,role) VALUES($1::uuid,$1,'synthetic','admin')`,
+          reader.id,
+        );
+      const pending = await Promise.all(
+        readers.map(reader =>
+          withPublishedRegistry(() => requestDashboardSnapshot(site, reader, 'native:stats', p)),
+        ),
+      );
+      expect(pending.every(result => !result.ready)).toBe(true);
+      expect(
+        new Set(pending.map(result => (result.ready ? null : result.analysisJob.id))).size,
+      ).toBe(1);
+      const [count] = await q(
+        `SELECT count(*)::int AS n FROM liekan_analysis_query WHERE website_id=$1::uuid`,
+        site,
+      );
+      expect(count.n).toBe(1);
+      const [consumers] = await q(
+        `SELECT count(*)::int AS n FROM liekan_analysis_query_consumer c JOIN liekan_analysis_query q ON q.id=c.job_id WHERE q.website_id=$1::uuid`,
+        site,
+      );
+      expect(consumers.n).toBe(5);
+    } finally {
+      await sql('DELETE FROM liekan_analysis_query WHERE website_id=$1::uuid', site);
+      for (const reader of readers.slice(1))
+        await sql('DELETE FROM "user" WHERE user_id=$1::uuid', reader.id);
+    }
+  });
+  it.each(['same', 'other'])(
+    'reuses a cold producer that finishes between snapshot read and registration: %s actor',
+    async kind => {
+      const first = await read();
+      if (first.ready) throw new Error('expected a cold task');
+      const reader = kind === 'same' ? actor : { id: randomUUID(), role: 'admin' };
+      if (kind === 'other')
+        await sql(
+          `INSERT INTO "user"(user_id,username,password,role) VALUES($1::uuid,$1,'synthetic','admin')`,
+          reader.id,
+        );
+      const original = rollupDatabase.analysisTransaction;
+      let completed = false;
+      const spy = vi.spyOn(rollupDatabase, 'analysisTransaction').mockImplementation((async (
+        work: any,
+        level: any,
+      ) => {
+        let stale = false;
+        const result = await original(
+          tx =>
+            work(
+              new Proxy(tx, {
+                get(target, key) {
+                  if (key !== '$queryRawUnsafe') return Reflect.get(target, key);
+                  return async (statement: string, ...values: unknown[]) => {
+                    const rows = await target.$queryRawUnsafe(statement, ...values);
+                    if (
+                      !completed &&
+                      statement.includes('UPDATE liekan_dashboard_snapshot SET actor_id=')
+                    )
+                      stale = true;
+                    return rows;
+                  };
+                },
+              }),
+            ),
+          level,
+        );
+        if (stale && !completed) {
+          completed = true;
+          await finish(first.analysisJob.id);
+        }
+        return result;
+      }) as any);
+      try {
+        const second = await withPublishedRegistry(() =>
+          requestDashboardSnapshot(site, reader, 'native:stats', p),
+        );
+        expect(completed).toBe(true);
+        expect(second.ready).toBe(true);
+        expect(
+          (
+            await q(
+              'SELECT count(*)::int AS n FROM liekan_analysis_query WHERE website_id=$1::uuid',
+              site,
+            )
+          )[0].n,
+        ).toBe(1);
+      } finally {
+        spy.mockRestore();
+        if (kind === 'other') await sql('DELETE FROM "user" WHERE user_id=$1::uuid', reader.id);
+      }
+    },
+  );
+  it('stops automatic replacement of exhausted work until its input changes or a reader retries', async () => {
+    const pending = await read();
+    if (pending.ready === true) throw new Error('expected cold dashboard');
+    await sql(
+      "UPDATE liekan_analysis_query SET status='failed',attempts=4,queued_at=clock_timestamp()-interval '10 seconds',error_code='analysis-query-timeout' WHERE id=$1::uuid",
+      pending.analysisJob.id,
+    );
+    await sql(
+      "UPDATE liekan_dashboard_snapshot SET next_refresh_at=clock_timestamp()-interval '1 second' WHERE website_id=$1::uuid",
+      site,
+    );
+    await pumpDashboardSnapshots();
+    expect(
+      (
+        await q(
+          'SELECT count(*)::int AS n FROM liekan_analysis_query WHERE website_id=$1::uuid',
+          site,
+        )
+      )[0].n,
+    ).toBe(1);
+    await expect(read()).rejects.toMatchObject({ code: 'analysis-compute-blocked', status: 503 });
+    await sql('DELETE FROM liekan_analysis_query WHERE id=$1::uuid', pending.analysisJob.id);
+    await expect(read()).rejects.toMatchObject({ code: 'analysis-compute-blocked', status: 503 });
+    const retried = await read({ refresh: '1' });
+    expect(retried.ready).toBe(false);
+    if (retried.ready === false) expect(retried.analysisJob.id).not.toBe(pending.analysisJob.id);
+  });
+  it('retries transient failures after a bounded cooldown without requiring a data mutation', async () => {
+    const pending = await read();
+    if (pending.ready === true) throw new Error('expected cold dashboard');
+    await sql(
+      "UPDATE liekan_analysis_query SET status='failed',attempts=4,queued_at=clock_timestamp()-interval '10 seconds',error_code='analysis-compute-failed' WHERE id=$1::uuid",
+      pending.analysisJob.id,
+    );
+    await expect(read()).rejects.toMatchObject({ code: 'analysis-retry-deferred' });
+    await sql(
+      "UPDATE liekan_analysis_query SET updated_at=clock_timestamp()-interval '6 minutes' WHERE id=$1::uuid",
+      pending.analysisJob.id,
+    );
+    const next = await read();
+    if (next.ready === true) throw new Error('expected retried dashboard');
+    expect(next.analysisJob.id).not.toBe(pending.analysisJob.id);
+  });
+  it.each(['authority', 'publication', 'computation-budget'])(
+    'retains the retry policy for a failure during %s',
+    async phase => {
+      const pending = await read();
+      if (pending.ready) throw new Error('expected a cold dashboard');
+      const transaction = rollupDatabase.analysisTransaction;
+      const execution = await import('./analysis-query-execution');
+      const acquireError = Object.assign(
+        new Error('Unable to start a transaction in the given time'),
+        {
+          code: 'P2028',
+        },
+      );
+      let authorityChecks = 0;
+      const run = vi.spyOn(execution, 'executeAnalysisQuery').mockImplementation(async () => {
+        if (phase === 'computation-budget')
+          throw new AnalyticsUnavailable(
+            'Synthetic query budget exhausted',
+            5,
+            503,
+            'analysis-query-timeout',
+          );
+        return { pageviews: 1, visitors: 1 };
+      });
+      const intercepted = vi
+        .spyOn(rollupDatabase, 'analysisTransaction')
+        .mockImplementation((work, isolation) =>
+          transaction(
+            tx =>
+              work(
+                new Proxy(tx, {
+                  get(target, property) {
+                    if (property !== '$queryRawUnsafe' && property !== '$executeRawUnsafe')
+                      return Reflect.get(target, property);
+                    return async (statement: string, ...values: unknown[]) => {
+                      if (
+                        phase === 'authority' &&
+                        statement.includes('FROM website') &&
+                        statement.includes('FOR SHARE')
+                      ) {
+                        authorityChecks++;
+                        throw acquireError;
+                      }
+                      if (
+                        phase === 'publication' &&
+                        statement.includes("SET status='ready',result=")
+                      )
+                        throw acquireError;
+                      return target[property](statement, ...values);
+                    };
+                  },
+                }),
+              ),
+            isolation,
+          ),
+        );
+      try {
+        for (let attempt = 0; attempt < 4; attempt++) {
+          await sql(
+            'UPDATE liekan_analysis_query SET next_attempt_at=clock_timestamp() WHERE id=$1::uuid',
+            pending.analysisJob.id,
+          );
+          expect((await processAnalysisQuery(pending.analysisJob.id)).acquired).toBe(true);
+        }
+      } finally {
+        intercepted.mockRestore();
+        run.mockRestore();
+      }
+      const [failure] = await q(
+        'SELECT status,attempts,error_code FROM liekan_analysis_query WHERE id=$1::uuid',
+        pending.analysisJob.id,
+      );
+      expect(failure.status).toBe('failed');
+      expect(failure.attempts).toBe(4);
+      if (phase === 'computation-budget') {
+        expect(failure.error_code).toBe('analysis-query-timeout');
+        await expect(read()).rejects.toMatchObject({ code: 'analysis-compute-blocked' });
+      } else {
+        if (phase === 'authority') expect(authorityChecks).toBe(4);
+        expect(failure.error_code).toBe('analysis-compute-failed');
+        await expect(read()).rejects.toMatchObject({ code: 'analysis-retry-deferred' });
+        await sql(
+          "UPDATE liekan_analysis_query SET updated_at=clock_timestamp()-interval '6 minutes',queued_at=clock_timestamp()-interval '10 seconds' WHERE id=$1::uuid",
+          pending.analysisJob.id,
+        );
+        const retried = await read();
+        if (retried.ready) throw new Error('expected a new computation after cooldown');
+        expect(retried.analysisJob.id).not.toBe(pending.analysisJob.id);
+      }
+    },
+  );
+  it('holds website authority before locking an unchanged clock publication', async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const parameters = { ...p, resource: 'overview', chartPeriod: '30d' };
+    const initial = await withPublishedRegistry(() =>
+      requestDashboardSnapshot(site, actor, 'feature:page-report', parameters),
+    );
+    if (initial.ready) throw new Error('expected a cold overview');
+    await finish(initial.analysisJob.id);
+    clock.mockReturnValue(now + 31000);
+    const transaction = rollupDatabase.analysisTransaction;
+    const observer = new Client({ connectionString: process.env.DATABASE_URL });
+    await observer.connect();
+    const schema = new URL(process.env.DATABASE_URL).searchParams.get('schema');
+    let inspected = false;
+    vi.spyOn(rollupDatabase, 'analysisTransaction').mockImplementation((work, isolation) =>
+      transaction(
+        tx =>
+          work(
+            new Proxy(tx, {
+              get(target, property) {
+                if (property !== '$queryRawUnsafe') return Reflect.get(target, property);
+                return async (statement: string, ...values: unknown[]) => {
+                  if (
+                    !inspected &&
+                    statement.startsWith('SELECT * FROM liekan_dashboard_snapshot') &&
+                    statement.endsWith('FOR UPDATE')
+                  ) {
+                    inspected = true;
+                    await observer.query('BEGIN');
+                    try {
+                      await observer.query(`SET LOCAL search_path TO "${schema}"`);
+                      await expect(
+                        observer.query(
+                          'SELECT website_id FROM website WHERE website_id=$1::uuid FOR UPDATE NOWAIT',
+                          [site],
+                        ),
+                      ).rejects.toMatchObject({ code: '55P03' });
+                    } finally {
+                      await observer.query('ROLLBACK');
+                    }
+                  }
+                  return target.$queryRawUnsafe(statement, ...values);
+                };
+              },
+            }),
+          ),
+        isolation,
+      ),
+    );
+    try {
+      const reused = await withPublishedRegistry(() =>
+        requestDashboardSnapshot(site, actor, 'feature:page-report', parameters),
+      );
+      expect(reused.ready).toBe(true);
+      expect(inspected).toBe(true);
+    } finally {
+      await observer.end();
+    }
+  });
+  it('retains deterministic failure evidence when expiry maintenance runs before the next snapshot check', async () => {
+    const pending = await read();
+    if (pending.ready) throw new Error('expected cold dashboard');
+    await sql(
+      "UPDATE liekan_analysis_query SET status='failed',attempts=4,error_code='analysis-query-timeout',queued_at=clock_timestamp()-interval '1 day',retention_until=clock_timestamp()-interval '1 second' WHERE id=$1::uuid",
+      pending.analysisJob.id,
+    );
+    await pumpAnalysisQueries({ send: vi.fn(), update: vi.fn() } as any);
+    expect(
+      await q('SELECT id FROM liekan_analysis_query WHERE id=$1::uuid', pending.analysisJob.id),
+    ).toHaveLength(0);
+    await expect(read()).rejects.toMatchObject({ code: 'analysis-compute-blocked' });
+  });
+  it('joins a concurrent explicit retry when the failed-task marker has already changed', async () => {
+    const pending = await read();
+    if (pending.ready) throw new Error('expected cold dashboard');
+    await sql(
+      "UPDATE liekan_analysis_query SET status='failed',attempts=4,queued_at=clock_timestamp()-interval '10 seconds',error_code='analysis-query-timeout' WHERE id=$1::uuid",
+      pending.analysisJob.id,
+    );
+    const transaction = rollupDatabase.analysisTransaction;
+    let retried: Awaited<ReturnType<typeof read>>;
+    let intercepted = false;
+    vi.spyOn(rollupDatabase, 'analysisTransaction').mockImplementation(async callback =>
+      transaction(async tx =>
+        callback(
+          new Proxy(tx, {
+            get(target, property) {
+              if (property !== '$executeRawUnsafe') return Reflect.get(target, property);
+              return async (statement: string, ...values: unknown[]) => {
+                if (
+                  !intercepted &&
+                  statement.includes("SET error_code='dashboard-compute-failed'")
+                ) {
+                  intercepted = true;
+                  retried = await read({ refresh: '1' });
+                }
+                return target.$executeRawUnsafe(statement, ...values);
+              };
+            },
+          }),
+        ),
+      ),
+    );
+    const joined = await read();
+    expect(intercepted).toBe(true);
+    expect(retried).toMatchObject({ ready: false });
+    expect(joined).toMatchObject({ ready: false });
+    if (!joined.ready && !retried.ready) expect(joined.analysisJob.id).toBe(retried.analysisJob.id);
+  });
+  it('preserves a deterministic first-attempt failure after the last reader leaves', async () => {
+    const pending = await read();
+    if (pending.ready) throw new Error('expected cold dashboard');
+    await sql(
+      "UPDATE liekan_analysis_query SET status='failed',attempts=1,error_code='analysis-count-overflow' WHERE id=$1::uuid",
+      pending.analysisJob.id,
+    );
+    await sql(
+      "UPDATE liekan_dashboard_snapshot SET last_read_at=clock_timestamp()-interval '1 day',next_refresh_at=clock_timestamp()-interval '1 second' WHERE website_id=$1::uuid",
+      site,
+    );
+    await pumpDashboardSnapshots();
+    expect(
+      (
+        await q(
+          'SELECT error_code FROM liekan_analysis_query WHERE id=$1::uuid',
+          pending.analysisJob.id,
+        )
+      )[0].error_code,
+    ).toBe('analysis-count-overflow');
+    await expect(read()).rejects.toMatchObject({ code: 'analysis-compute-blocked' });
+    expect(
+      (
+        await q(
+          'SELECT count(*)::int AS n FROM liekan_analysis_query WHERE website_id=$1::uuid',
+          site,
+        )
+      )[0].n,
+    ).toBe(1);
+  });
+  it('reuses unchanged overview facts across a new clock window and still observes late input', async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const parameters = { ...p, resource: 'overview', chartPeriod: '30d' };
+    const request = () =>
+      withPublishedRegistry(() =>
+        requestDashboardSnapshot(site, actor, 'feature:page-report', parameters),
+      );
+    const pending = await request();
+    if (pending.ready === true) throw new Error('expected cold overview');
+    await finish(pending.analysisJob.id);
+    clock.mockReturnValue(now + 31000);
+    const reused = await request();
+    expect(reused.ready).toBe(true);
+    expect(
+      (
+        await q(
+          'SELECT count(*)::int AS n FROM liekan_analysis_query WHERE website_id=$1::uuid',
+          site,
+        )
+      )[0].n,
+    ).toBe(1);
+    if (reused.ready)
+      expect(reused.value.meta.snapshot.dataThrough).toBeGreaterThan(
+        Math.floor(now / 30000) * 30000,
+      );
+    await event('2026-01-01T02:00Z');
+    await request();
+    expect(
+      (
+        await q(
+          'SELECT count(*)::int AS n FROM liekan_analysis_query WHERE website_id=$1::uuid',
+          site,
+        )
+      )[0].n,
+    ).toBe(2);
+  });
+  it.each([
+    ['ai/overview', 'zh-CN'],
+    ['ai/bots', 'en-US'],
+    ['ai/pages', 'zh-CN'],
+    ['ai/preference', 'en-US'],
+  ] as const)(
+    'reuses unchanged %s with the same public projection as recomputation in %s',
+    async (resource, locale) => {
+      const now = aiSnapshotNow();
+      const today = Math.floor(now / 86400000) * 86400000;
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      const [log] = await aiLogs([now - 60000]);
+      await event(new Date(now - 60000).toISOString());
+      await sql(
+        `INSERT INTO liekan_catalog(website_id,path,title,content_type,content_updated_at)
+         VALUES($1::uuid,'/synthetic-ai-snapshot','Snapshot page','article',$2)`,
+        site,
+        new Date(now - 2 * 3600000),
+      );
+      const parameters = {
+        startAt: today - 2 * 86400000,
+        endAt: today + 86400000,
+        resource,
+        chartPeriod: '30d',
+        timezone: 'UTC',
+        crawlerMetricsVersion: 1,
+      };
+      const request = (refresh = false) =>
+        withPublishedRegistry(() =>
+          requestDashboardSnapshot(
+            site,
+            actor,
+            'feature:page-report',
+            { ...parameters, ...(refresh ? { refresh: '1' } : {}) },
+            locale,
+          ),
+        );
+      const initial = await request();
+      if (initial.ready) throw new Error('expected a cold AI page');
+      await finish(initial.analysisJob.id);
+      const before = await request();
+      if (!before.ready) throw new Error('expected a published AI page');
+      clock.mockReturnValue(now + 31000);
+      const reused = await request();
+      if (!reused.ready) throw new Error('expected a reused AI page');
+      const nextEnd = Math.floor((now + 31000) / 30000) * 30000;
+      expect(reused.value.range.endAt).toBe(nextEnd);
+      expect(reused.value.meta.snapshot).toMatchObject({ dataThrough: nextEnd, state: 'ready' });
+      expect(
+        await q('SELECT id FROM liekan_analysis_query WHERE website_id=$1::uuid', site),
+      ).toHaveLength(1);
+      if (reused.value.meta.population)
+        expect(reused.value.meta.population.range.endAt).toBe(nextEnd);
+      const [saved] = await q(
+        'SELECT result FROM liekan_dashboard_snapshot WHERE website_id=$1::uuid',
+        site,
+      );
+      if (['ai/overview', 'ai/preference'].includes(resource))
+        expect(saved.result.populations.length).toBeGreaterThan(0);
+      expect(saved.result.populations.every(population => population.range.endAt === nextEnd)).toBe(
+        true,
+      );
+      if (['ai/bots', 'ai/pages'].includes(resource)) {
+        expect(reused.value.meta.crawlerEvidenceView.query.endAt).toBe(nextEnd);
+        expect(reused.value.meta.crawlerEvidenceView.snapshot).not.toBe(
+          before.value.meta.crawlerEvidenceView.snapshot,
+        );
+      }
+      const forced = await request(true);
+      if (forced.ready) throw new Error('expected an explicit recomputation');
+      await expectAiProducerClock(forced.analysisJob.id, nextEnd);
+      await finish(forced.analysisJob.id);
+      const recomputed = await request();
+      if (!recomputed.ready) throw new Error('expected a recomputed AI page');
+      const content = (value: any) => {
+        const copy = structuredClone(value);
+        delete copy.meta.generatedAt;
+        delete copy.meta.expiresAt;
+        return copy;
+      };
+      if (process.env.LIEKAN_ANALYSIS_ROLLUPS_OUTPUT)
+        await writeFile(
+          `${process.env.LIEKAN_ANALYSIS_ROLLUPS_OUTPUT}/snapshot-reuse-${resource.replace('/', '-')}.json`,
+          JSON.stringify(
+            { reused: content(reused.value), recomputed: content(recomputed.value) },
+            null,
+            2,
+          ),
+          { mode: 0o600 },
+        );
+      expect(content(reused.value)).toEqual(content(recomputed.value));
+      await sql('UPDATE liekan_log SET status=201 WHERE website_id=$1::uuid AND id=$2', site, log);
+      clock.mockReturnValue(now + 62000);
+      expect(await request()).toMatchObject({ ready: true, snapshotState: 'updating' });
+      expect(
+        await q('SELECT id FROM liekan_analysis_query WHERE website_id=$1::uuid', site),
+      ).toHaveLength(3);
+    },
+  );
+  it('recomputes bot trends when the moving previous interval admits an existing historical log', async () => {
+    const now = aiSnapshotNow();
+    const today = Math.floor(now / 86400000) * 86400000;
+    const oldEnd = Math.floor(now / 30000) * 30000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const startAt = today - 86400000;
+    await aiLogs([now - 60000, 2 * startAt - oldEnd - 10000]);
+    const parameters = {
+      startAt,
+      endAt: today + 86400000,
+      resource: 'ai/bots',
+      timezone: 'UTC',
+      crawlerMetricsVersion: 1,
+    };
+    const request = () =>
+      withPublishedRegistry(() =>
+        requestDashboardSnapshot(site, actor, 'feature:page-report', parameters),
+      );
+    const pending = await request();
+    if (pending.ready) throw new Error('expected cold bots');
+    await finish(pending.analysisJob.id);
+    const before = await request();
+    if (!before.ready) throw new Error('expected published bots');
+    expect(before.value.tables.botBody[0].trend).toBeNull();
+    clock.mockReturnValue(now + 31000);
+    await request();
+    const jobs = await q(
+      'SELECT id FROM liekan_analysis_query WHERE website_id=$1::uuid ORDER BY sequence',
+      site,
+    );
+    expect(jobs).toHaveLength(2);
+    await expectAiProducerClock(jobs[1].id, Math.floor((now + 31000) / 30000) * 30000);
+    await finish(jobs[1].id);
+    const after = await request();
+    if (!after.ready) throw new Error('expected recomputed bots');
+    expect(after.value.tables.botBody[0].trend).toBe(0);
+  });
+  it('recomputes page freshness when elapsed content age crosses a displayed day', async () => {
+    const now = aiSnapshotNow();
+    const today = Math.floor(now / 86400000) * 86400000;
+    const oldEnd = Math.floor(now / 30000) * 30000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    await aiLogs([now - 60000]);
+    await sql(
+      `INSERT INTO liekan_catalog(website_id,path,title,content_type,content_updated_at)
+       VALUES($1::uuid,'/synthetic-ai-snapshot','Fresh page','article',$2)`,
+      site,
+      new Date(oldEnd - 86400000 + 15000),
+    );
+    const parameters = {
+      startAt: today - 86400000,
+      endAt: today + 86400000,
+      resource: 'ai/pages',
+      timezone: 'UTC',
+      crawlerMetricsVersion: 1,
+    };
+    const request = () =>
+      withPublishedRegistry(() =>
+        requestDashboardSnapshot(site, actor, 'feature:page-report', parameters),
+      );
+    const pending = await request();
+    if (pending.ready) throw new Error('expected cold pages');
+    await finish(pending.analysisJob.id);
+    const before = await request();
+    if (!before.ready) throw new Error('expected published pages');
+    expect(before.value.tables.apBody[0].freshness).toBe('0 天');
+    clock.mockReturnValue(now + 31000);
+    await request();
+    const jobs = await q(
+      'SELECT id FROM liekan_analysis_query WHERE website_id=$1::uuid ORDER BY sequence',
+      site,
+    );
+    expect(jobs).toHaveLength(2);
+    await expectAiProducerClock(jobs[1].id, Math.floor((now + 31000) / 30000) * 30000);
+    await finish(jobs[1].id);
+    const after = await request();
+    if (!after.ready) throw new Error('expected recomputed pages');
+    expect(after.value.tables.apBody[0].freshness).toBe('1 天');
+  });
+  it('attaches advanced crawler evidence with the fingerprint transaction and its repeatable snapshot', async () => {
+    const now = aiSnapshotNow();
+    const today = Math.floor(now / 86400000) * 86400000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    await aiLogs([now - 60000]);
+    const parameters = {
+      startAt: today,
+      endAt: today + 86400000,
+      resource: 'ai/bots',
+      timezone: 'UTC',
+      crawlerMetricsVersion: 1,
+    };
+    const request = () =>
+      withPublishedRegistry(() =>
+        requestDashboardSnapshot(site, actor, 'feature:page-report', parameters),
+      );
+    const pending = await request();
+    if (pending.ready) throw new Error('expected cold bots');
+    await finish(pending.analysisJob.id);
+    const transaction = rollupDatabase.analysisTransaction;
+    let fingerprintTransaction: object | undefined;
+    let evidenceTransaction: object | undefined;
+    vi.spyOn(rollupDatabase, 'analysisTransaction').mockImplementation((work, isolation) =>
+      transaction(
+        tx =>
+          work(
+            new Proxy(tx, {
+              get(target, property) {
+                if (property !== '$queryRawUnsafe') return Reflect.get(target, property);
+                return async (statement: string, ...values: unknown[]) => {
+                  if (statement.includes('SELECT liekan_dashboard_fingerprint'))
+                    fingerprintTransaction = tx;
+                  if (statement.startsWith('SELECT path,updated_at AS "updatedAt"')) {
+                    evidenceTransaction = tx;
+                    expect(isolation).toBe('RepeatableRead');
+                  }
+                  return target.$queryRawUnsafe(statement, ...values);
+                };
+              },
+            }),
+          ),
+        isolation,
+      ),
+    );
+    clock.mockReturnValue(now + 31000);
+    const reused = await request();
+    expect(reused.ready).toBe(true);
+    expect(evidenceTransaction).toBeDefined();
+    expect(evidenceTransaction).toBe(fingerprintTransaction);
+  });
+  it('falls back to normal admission when an unchanged-clock transaction loses a serialization race', async () => {
+    const now = aiSnapshotNow();
+    const today = Math.floor(now / 86400000) * 86400000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const parameters = {
+      startAt: today,
+      endAt: today + 86400000,
+      resource: 'ai/bots',
+      timezone: 'UTC',
+      crawlerMetricsVersion: 1,
+    };
+    const request = () =>
+      withPublishedRegistry(() =>
+        requestDashboardSnapshot(site, actor, 'feature:page-report', parameters),
+      );
+    const pending = await request();
+    if (pending.ready) throw new Error('expected cold bots');
+    await finish(pending.analysisJob.id);
+    const transaction = rollupDatabase.analysisTransaction;
+    let rejected = false;
+    vi.spyOn(rollupDatabase, 'analysisTransaction').mockImplementation((work, isolation) => {
+      if (!rejected && isolation === 'RepeatableRead') {
+        rejected = true;
+        return Promise.reject(
+          Object.assign(new Error('synthetic concurrent publication'), { code: 'P2034' }),
+        );
+      }
+      return transaction(work, isolation);
+    });
+    clock.mockReturnValue(now + 31000);
+    expect(await request()).toMatchObject({ ready: true, snapshotState: 'updating' });
+    expect(rejected).toBe(true);
+    expect(
+      await q('SELECT id FROM liekan_analysis_query WHERE website_id=$1::uuid', site),
+    ).toHaveLength(2);
+  });
+  it('invalidates a reused overview when import metadata changes without new logs', async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const parameters = { ...p, resource: 'overview', chartPeriod: '30d' };
+    const request = () =>
+      withPublishedRegistry(() =>
+        requestDashboardSnapshot(site, actor, 'feature:page-report', parameters),
+      );
+    const pending = await request();
+    if (pending.ready === true) throw new Error('expected cold overview');
+    await finish(pending.analysisJob.id);
+    await sql(
+      'INSERT INTO liekan_import(id,website_id,digest,accepted,rejected) VALUES($1::uuid,$2::uuid,$1,1,0)',
+      randomUUID(),
+      site,
+    );
+    clock.mockReturnValue(now + 31000);
+    const stale = await request();
+    expect(stale.ready).toBe(true);
+    const jobs = await q(
+      'SELECT id FROM liekan_analysis_query WHERE website_id=$1::uuid ORDER BY sequence',
+      site,
+    );
+    expect(jobs).toHaveLength(2);
+    await finish(jobs[1].id);
+    const next = await request();
+    if (!next.ready) throw new Error('expected a published overview');
+    expect(next.value.meta.latestImportAt).not.toBeNull();
+  });
+  it('projects a reused live overview and its population evidence identically to a new computation', async () => {
+    const now = Math.ceil(Date.now() / 3600000) * 3600000 + 300000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const startAt = Math.floor(now / 86400000) * 86400000;
+    await event(new Date(now - 60000).toISOString());
+    const parameters = {
+      startAt,
+      endAt: startAt + 86400000 - 1,
+      timezone: 'UTC',
+      resource: 'overview',
+      chartPeriod: 'today',
+    };
+    const request = (refresh = false) =>
+      withPublishedRegistry(() =>
+        requestDashboardSnapshot(site, actor, 'feature:page-report', {
+          ...parameters,
+          ...(refresh ? { refresh: '1' } : {}),
+        }),
+      );
+    const pending = await request();
+    if (pending.ready) throw new Error('expected cold overview');
+    await finish(pending.analysisJob.id);
+    clock.mockReturnValue(now + 31000);
+    const reused = await request();
+    if (!reused.ready) throw new Error('expected reused overview');
+    const nextEnd = Math.floor((now + 31000) / 30000) * 30000 - 1;
+    expect(reused.value.range.endAt).toBe(nextEnd);
+    expect(reused.value.meta.population.range.endAt).toBe(nextEnd);
+    expect(reused.value.meta.trendPopulation.range.endAt).toBe(nextEnd);
+    const [snapshot] = await q(
+      'SELECT result FROM liekan_dashboard_snapshot WHERE website_id=$1::uuid',
+      site,
+    );
+    expect(snapshot.result.populations.length).toBeGreaterThan(0);
+    expect(
+      snapshot.result.populations.every(population => population.range.endAt === nextEnd),
+    ).toBe(true);
+    const forced = await request(true);
+    if (forced.ready) throw new Error('expected explicit fresh computation');
+    await finish(forced.analysisJob.id);
+    const recomputed = await request();
+    if (!recomputed.ready) throw new Error('expected published result');
+    const content = (value: any) => {
+      const copy = structuredClone(value);
+      delete copy.meta.generatedAt;
+      delete copy.meta.expiresAt;
+      return copy;
+    };
+    expect(content(reused.value)).toEqual(content(recomputed.value));
+  });
+  it('observes a log exactly at the next inclusive today cutoff', async () => {
+    const now = Math.floor(Date.now() / 30000) * 30000 + 5000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const midnight = Math.floor(now / 86400000) * 86400000;
+    const imported = randomUUID();
+    await sql(
+      'INSERT INTO liekan_import(id,website_id,digest,accepted,rejected) VALUES($1::uuid,$2::uuid,$1,1,0)',
+      imported,
+      site,
+    );
+    const parameters = {
+      startAt: midnight,
+      endAt: midnight + 86400000 - 1,
+      timezone: 'UTC',
+      resource: 'overview',
+      chartPeriod: 'today',
+    };
+    const request = () =>
+      withPublishedRegistry(() =>
+        requestDashboardSnapshot(site, actor, 'feature:page-report', parameters),
+      );
+    const initial = await request();
+    if (initial.ready) throw new Error('expected cold overview');
+    await finish(initial.analysisJob.id);
+    const cutoff = Math.floor((now + 31000) / 30000) * 30000;
+    await sql(
+      `INSERT INTO liekan_log(id,website_id,import_id,created_at,path,method,status,bytes,ip_masked,ip_hash,user_agent,location,bot,vendor,bot_type,verification)
+      VALUES($1,$2::uuid,$3::uuid,$4,'/boundary','GET',200,10,'','synthetic','Synthetic fixture','','','','','unknown')`,
+      randomUUID(),
+      site,
+      imported,
+      new Date(cutoff),
+    );
+    clock.mockReturnValue(now + 31000);
+    await request();
+    const jobs = await q(
+      'SELECT id FROM liekan_analysis_query WHERE website_id=$1::uuid ORDER BY sequence',
+      site,
+    );
+    expect(jobs).toHaveLength(2);
+    await finish(jobs[1].id);
+    const result = await request();
+    if (!result.ready) throw new Error('expected published overview');
+    expect(result.value.cards.find(card => card.label === '今日总请求')?.value).toBe(1);
+  });
+  it('reuses a published overview through operational connection heartbeats', async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const source = randomUUID();
+    await sql(
+      "INSERT INTO liekan_log_source(id,website_id,kind,domain,created_by,state) VALUES($1::uuid,$2::uuid,'server','snapshot.invalid',$3::uuid,'active')",
+      source,
+      site,
+      actor.id,
+    );
+    const parameters = { ...p, resource: 'overview', chartPeriod: '30d' };
+    const request = () =>
+      withPublishedRegistry(() =>
+        requestDashboardSnapshot(site, actor, 'feature:page-report', parameters),
+      );
+    const pending = await request();
+    if (pending.ready) throw new Error('expected cold overview');
+    await finish(pending.analysisJob.id);
+    await sql(
+      'UPDATE liekan_log_source SET last_permission_check_at=clock_timestamp(),last_heartbeat_at=clock_timestamp(),provider_lease=$2::uuid WHERE id=$1::uuid',
+      source,
+      randomUUID(),
+    );
+    clock.mockReturnValue(now + 31000);
+    expect((await request()).ready).toBe(true);
+    expect(
+      await q('SELECT id FROM liekan_analysis_query WHERE website_id=$1::uuid', site),
+    ).toHaveLength(1);
+    await sql("UPDATE liekan_log_source SET state='disconnected' WHERE id=$1::uuid", source);
+    clock.mockReturnValue(now + 62000);
+    await request();
+    expect(
+      await q('SELECT id FROM liekan_analysis_query WHERE website_id=$1::uuid', site),
+    ).toHaveLength(2);
+    await sql('DELETE FROM liekan_log_source WHERE id=$1::uuid', source);
+  });
+  it.each(['risk processing', 'log connection'])(
+    'invalidates an unchanged overview after %s metadata changes',
+    async kind => {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      const parameters = { ...p, resource: 'overview', chartPeriod: '30d' };
+      const request = () =>
+        withPublishedRegistry(() =>
+          requestDashboardSnapshot(site, actor, 'feature:page-report', parameters),
+        );
+      const pending = await request();
+      if (pending.ready) throw new Error('expected cold overview');
+      await finish(pending.analysisJob.id);
+      if (kind === 'risk processing') {
+        await sql(
+          "INSERT INTO liekan_browser_risk_state(website_id,epoch,next_window,rule_version) SELECT website_id,epoch,clock_timestamp(),'fixture' FROM liekan_analysis_site WHERE website_id=$1::uuid ON CONFLICT(website_id) DO UPDATE SET computed_at=clock_timestamp()",
+          site,
+        );
+      } else {
+        await sql(
+          "INSERT INTO liekan_log_source(id,website_id,kind,domain,created_by,state) VALUES($1::uuid,$2::uuid,'server','snapshot.invalid',$3::uuid,'active')",
+          randomUUID(),
+          site,
+          actor.id,
+        );
+      }
+      clock.mockReturnValue(now + 31000);
+      expect((await request()).ready).toBe(true);
+      expect(
+        await q('SELECT id FROM liekan_analysis_query WHERE website_id=$1::uuid', site),
+      ).toHaveLength(2);
+      await sql('DELETE FROM liekan_log_source WHERE website_id=$1::uuid', site);
+    },
+  );
   it('keeps unviewed prewarming off the foreground dashboard permit', async () => {
     const seed = await withPublishedRegistry(() =>
       requestDashboardSnapshot(site, actor, 'native:stats', p, 'zh-CN', false),
@@ -196,7 +1117,7 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
     );
     expect(promoted).toMatchObject({ attempts: 0, due: true, fenced: true });
     expect(+new Date(promoted.pending_through)).toBe(midnight + 120000);
-    expect(+new Date(promoted.dependency_end)).toBe(midnight + 120000);
+    expect(+new Date(promoted.dependency_end)).toBe(midnight + 120001);
     clock.mockRestore();
     await finish(seed.analysisJob.id);
     expect(await readSeed(true)).toMatchObject({ ready: true });
@@ -256,6 +1177,12 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
     expect(await read()).toMatchObject({ ready: true, value: { pageviews: 1 } });
   });
   it('parks an idle failed dashboard instead of starting another retry batch', async () => {
+    // Earlier cases keep their publications; this maintenance scenario owns the current website.
+    await sql(
+      "UPDATE liekan_dashboard_snapshot SET next_refresh_at='9999-12-31' WHERE actor_id=$2::uuid AND website_id<>$1::uuid",
+      site,
+      actor.id,
+    );
     const pending = await read();
     if (pending.ready === true) throw new Error('expected cold dashboard');
     await sql(
@@ -354,6 +1281,78 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
     await sql('UPDATE liekan_analysis_query SET attempts=1 WHERE id=$1::uuid', task.analysisJob.id);
     expect((await withAnalysisPermit('history', async () => true)).acquired).toBe(false);
   });
+  it('resumes a paused common seed after coverage changes while unchanged input stays parked', async () => {
+    const parameters = {
+      resource: 'overview',
+      chartPeriod: 'today',
+      ...dashboardWarmRanges('UTC')[0],
+      timezone: 'UTC',
+    };
+    const open = () =>
+      withPublishedRegistry(() =>
+        requestDashboardSnapshot(site, actor, 'feature:page-report', parameters, 'zh-CN', false),
+      );
+    const pending = await open();
+    if (!('analysisJob' in pending)) throw new Error('expected a cold common seed');
+    await sql(
+      "UPDATE liekan_analysis_query SET status='failed',error_code='analysis-idle' WHERE id=$1::uuid",
+      pending.analysisJob.id,
+    );
+    await pumpDashboardSnapshots();
+    await expect(open()).rejects.toMatchObject({ code: 'dashboard-paused' });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31000);
+    await expect(open()).rejects.toMatchObject({ code: 'dashboard-paused' });
+    clock.mockRestore();
+    await sql(
+      `INSERT INTO liekan_analysis_manifest(website_id,epoch,family,bucket,bucket_end,generation,fingerprint,versions,row_count)
+      SELECT website_id,epoch,'visit','2026-01-01','2026-01-01T01:00Z',$2::uuid,'synthetic-coverage','{}',0
+      FROM liekan_analysis_site WHERE website_id=$1::uuid`,
+      site,
+      randomUUID(),
+    );
+    const resumed = await open();
+    expect(resumed.ready).toBe(false);
+    expect(
+      (
+        await q('SELECT error_code FROM liekan_dashboard_snapshot WHERE website_id=$1::uuid', site)
+      )[0].error_code,
+    ).toBeNull();
+  });
+  it('serves a default gap while automatic history waits without any real reader', async () => {
+    await sql("UPDATE liekan_analysis_site SET mode='disabled' WHERE website_id<>$1::uuid", site);
+    await seedDashboardSnapshots();
+    const [task] = await q(
+      "SELECT id FROM liekan_analysis_query WHERE website_id=$1::uuid AND status='queued'",
+      site,
+    );
+    await sql(
+      "UPDATE liekan_analysis_background_lease SET history_waiting_at=clock_timestamp()-interval '1 minute',interactive_turns=0,default_turns=0 WHERE id",
+    );
+    await finish(task.id);
+    expect((await withAnalysisPermit('history', async () => true)).acquired).toBe(true);
+  });
+  it('gives an aged default gap one turn after two real foreground units', async () => {
+    await sql("UPDATE liekan_analysis_site SET mode='disabled' WHERE website_id<>$1::uuid", site);
+    await seedDashboardSnapshots();
+    const [task] = await q(
+      "SELECT id FROM liekan_analysis_query WHERE website_id=$1::uuid AND status='queued'",
+      site,
+    );
+    await sql(
+      "UPDATE liekan_analysis_query SET queued_at=clock_timestamp()-interval '31 seconds' WHERE id=$1::uuid",
+      task.id,
+    );
+    const foreground = await read();
+    expect(foreground.ready).toBe(false);
+    expect((await withAnalysisPermit('default', async () => true)).acquired).toBe(false);
+    await withAnalysisPermit('dashboard', async () => true);
+    await withAnalysisPermit('dashboard', async () => true);
+    await finish(task.id);
+    expect(
+      (await q('SELECT default_turns FROM liekan_analysis_background_lease WHERE id'))[0]
+        .default_turns,
+    ).toBe(0);
+  });
   it('uses remaining seed space without evicting and rebuilding a current seed', async () => {
     await sql("UPDATE liekan_analysis_site SET mode='disabled' WHERE website_id<>$1::uuid", site);
     await sql(
@@ -399,6 +1398,36 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
       "DELETE FROM liekan_dashboard_snapshot WHERE website_id=$1::uuid AND query_key LIKE 'synthetic-front-%'",
       site,
     );
+  });
+  it('keeps default placeholder registration within the site and global capacity boundary', async () => {
+    await sql("UPDATE liekan_analysis_site SET mode='disabled' WHERE website_id<>$1::uuid", site);
+    const spy = vi.spyOn(rollupDatabase, 'analysisCapacity').mockResolvedValue({
+      siteBytes: '1073741824',
+      globalBytes: '8589934592',
+      siteLimit: 1073741824,
+      globalLimit: 8589934592,
+    });
+    try {
+      await seedDashboardSnapshots();
+      expect(
+        (
+          await q(
+            'SELECT count(*)::int AS n FROM liekan_dashboard_snapshot WHERE website_id=$1::uuid',
+            site,
+          )
+        )[0].n,
+      ).toBe(0);
+      expect(
+        (
+          await q(
+            'SELECT count(*)::int AS n FROM liekan_analysis_query WHERE website_id=$1::uuid',
+            site,
+          )
+        )[0].n,
+      ).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
   it('prewarms Today and seven-day results at full capacity and reuses them across an hour', async () => {
     await sql("UPDATE liekan_analysis_site SET mode='disabled' WHERE website_id<>$1::uuid", site);
@@ -627,13 +1656,13 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
     );
     await finish(seed.id);
     const [published] = await q(
-      'SELECT query_key,generated_at FROM liekan_dashboard_snapshot WHERE website_id=$1::uuid',
+      'SELECT query_key,generated_at FROM liekan_dashboard_snapshot WHERE website_id=$1::uuid AND result IS NOT NULL',
       site,
     );
     await sql(
       `INSERT INTO liekan_dashboard_snapshot(website_id,query_key,actor_id,target,parameters,locale,strong_version,epoch,calendar_day,dependency_end,last_read_at)
        SELECT website_id,'synthetic-foreground-lru-'||n,$2::uuid,'native:stats','{}','zh-CN','synthetic',epoch,'','2026-01-01',clock_timestamp()-interval '1 day'
-       FROM liekan_analysis_site CROSS JOIN generate_series(1,199) n WHERE website_id=$1::uuid`,
+       FROM liekan_analysis_site CROSS JOIN generate_series(1,(SELECT 200-count(*)::int FROM liekan_dashboard_snapshot WHERE website_id=$1::uuid)) n WHERE website_id=$1::uuid`,
       site,
       actor.id,
     );
@@ -730,6 +1759,7 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
       'UPDATE liekan_analysis_site SET dashboard_seed_checked_at=NULL WHERE website_id=$1::uuid',
       site,
     );
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     const { dashboardWarmRanges } = await import('./dashboard-snapshot-model');
     const ranges = dashboardWarmRanges('Asia/Shanghai');
     for (const [index, range] of ranges.entries()) {
@@ -740,11 +1770,13 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
           site,
         );
         expect(cold?.parameters).toMatchObject({
-          resource,
-          chartPeriod: ['today', '7d', '30d'][index],
+          ...(resource === 'logs' ? {} : { resource, chartPeriod: ['today', '7d', '30d'][index] }),
           startAt: range.startAt,
-          endAt: range.endAt + (resource.startsWith('ai/') ? 1 : 0),
-          ...(resource.startsWith('ai/')
+          endAt:
+            resource === 'logs'
+              ? Math.floor(Date.now() / 300000) * 300000
+              : range.endAt + (resource.startsWith('ai/') ? 1 : 0),
+          ...(resource.startsWith('ai/') || resource === 'logs'
             ? { crawlerIdentityScope: 'all', crawlerMetricsVersion: 1 }
             : {}),
         });
@@ -759,6 +1791,17 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
     expect(publications.every(row => +new Date(row.last_read_at) === 0 && row.result != null)).toBe(
       true,
     );
+    expect(
+      await withPublishedRegistry(() =>
+        analysisTransaction(tx => dashboardReadiness(tx, site, actor)),
+      ),
+    ).toMatchObject({
+      expected: warmResources.length * 3,
+      ready: warmResources.length * 3,
+      preparing: 0,
+      unregistered: 0,
+      oldestPendingAt: null,
+    });
     const selected = ranges[0];
     expect(
       await withPublishedRegistry(() =>
@@ -1132,37 +2175,34 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
       await boss.start();
       try {
         await pumpAnalysisQueries(boss);
-        await withAnalysisPermit(
-          kind === 'native-heavy' ? 'interactive' : 'dashboard',
-          async () => {
-            const [delivery] = await boss.fetch<{ id: string }>(ANALYSIS_QUERY_QUEUE, {
-              includeMetadata: true,
-            });
-            expect(delivery.data.id).toBe(key);
-            if (kind === 'active-seed') {
-              expect(delivery.priority).toBe(0);
-              const joined = await read();
-              expect(joined).toMatchObject({ ready: false, analysisJob: { id: key } });
-            }
-            expect(delivery.retryLimit).toBe(10);
-            await expect(processAnalysisQueryDelivery(delivery, boss)).resolves.toBeUndefined();
-            expect(await boss.complete(ANALYSIS_QUERY_QUEUE, delivery)).toMatchObject({
-              affected: 0,
-            });
-            const [waiting] = await boss.findJobs(ANALYSIS_QUERY_QUEUE, { key, queued: true });
-            expect(waiting).toMatchObject({ state: 'retry', priority: 0, retryLimit: 10 });
-            // A stale settlement preserves a later foreground promotion of the waiting delivery.
-            await boss.update(ANALYSIS_QUERY_QUEUE, undefined, { id: delivery.id, priority: 10 });
-            await processAnalysisQueryDelivery(delivery, boss);
-            const [promoted] = await boss.findJobs(ANALYSIS_QUERY_QUEUE, { key, queued: true });
-            expect(promoted).toMatchObject({ state: 'retry', priority: 10, retryCount: 0 });
-            const [queued] = await q(
-              'SELECT status,attempts FROM liekan_analysis_query WHERE id=$1::uuid',
-              key,
-            );
-            expect(queued).toEqual({ status: 'queued', attempts: 0 });
-          },
-        );
+        await withBlockedLane(kind === 'native-heavy' ? 'interactive' : 'dashboard', async () => {
+          const [delivery] = await boss.fetch<{ id: string }>(ANALYSIS_QUERY_QUEUE, {
+            includeMetadata: true,
+          });
+          expect(delivery.data.id).toBe(key);
+          if (kind === 'active-seed') {
+            expect(delivery.priority).toBe(0);
+            const joined = await read();
+            expect(joined).toMatchObject({ ready: false, analysisJob: { id: key } });
+          }
+          expect(delivery.retryLimit).toBe(10);
+          await expect(processAnalysisQueryDelivery(delivery, boss)).resolves.toBeUndefined();
+          expect(await boss.complete(ANALYSIS_QUERY_QUEUE, delivery)).toMatchObject({
+            affected: 0,
+          });
+          const [waiting] = await boss.findJobs(ANALYSIS_QUERY_QUEUE, { key, queued: true });
+          expect(waiting).toMatchObject({ state: 'retry', priority: 0, retryLimit: 10 });
+          // A stale settlement preserves a later foreground promotion of the waiting delivery.
+          await boss.update(ANALYSIS_QUERY_QUEUE, undefined, { id: delivery.id, priority: 10 });
+          await processAnalysisQueryDelivery(delivery, boss);
+          const [promoted] = await boss.findJobs(ANALYSIS_QUERY_QUEUE, { key, queued: true });
+          expect(promoted).toMatchObject({ state: 'retry', priority: 10, retryCount: 0 });
+          const [queued] = await q(
+            'SELECT status,attempts FROM liekan_analysis_query WHERE id=$1::uuid',
+            key,
+          );
+          expect(queued).toEqual({ status: 'queued', attempts: 0 });
+        });
         let redelivery: any;
         await vi.waitFor(
           async () => {
@@ -1233,7 +2273,7 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
         if (heavy.ready === true) throw new Error('expected cold heavy fairness task');
         taskIds.push(heavy.analysisJob.id);
         await pumpAnalysisQueries(boss);
-        const held = await withAnalysisPermit(heldLane, async () => {
+        const held = await withBlockedLane(heldLane, async () => {
           await boss.work<{ id: string }>(
             ANALYSIS_QUERY_QUEUE,
             { localConcurrency: 2, batchSize: 1, pollingIntervalSeconds: 1 },
@@ -1577,6 +2617,124 @@ describe.skipIf(!enabled)('persistent dashboard publications in PostgreSQL', () 
     expect(published.n).toBe(1);
     expect(await read()).toMatchObject({ ready: true, value: { pageviews: 1 } });
   });
+  it('keeps foreground authority available during retained-history boundary reads', async () => {
+    const transaction = rollupDatabase.analysisTransaction;
+    const observer = new Client({ connectionString: process.env.DATABASE_URL });
+    await observer.connect();
+    const schema = new URL(process.env.DATABASE_URL).searchParams.get('schema');
+    let inspected = false;
+    vi.spyOn(rollupDatabase, 'analysisTransaction').mockImplementation((work, isolation) =>
+      transaction(
+        tx =>
+          work(
+            new Proxy(tx, {
+              get(target, property) {
+                if (property !== '$queryRawUnsafe') return Reflect.get(target, property);
+                return async (statement: string, ...values: unknown[]) => {
+                  if (statement.includes('SELECT min(at) AS starts,max(at) AS ends')) {
+                    inspected = true;
+                    await observer.query('BEGIN');
+                    try {
+                      await observer.query(`SET LOCAL search_path TO "${schema}"`);
+                      const authority = await observer.query(
+                        'SELECT website_id FROM liekan_analysis_site WHERE website_id=$1::uuid FOR SHARE NOWAIT',
+                        [site],
+                      );
+                      expect(authority.rowCount).toBe(1);
+                    } finally {
+                      await observer.query('ROLLBACK');
+                    }
+                  }
+                  return target.$queryRawUnsafe(statement, ...values);
+                };
+              },
+            }),
+          ),
+        isolation,
+      ),
+    );
+    try {
+      await bootstrapAnalysisHistory(Date.now(), site);
+      expect(inspected).toBe(true);
+      expect(
+        await q('SELECT id FROM liekan_analysis_build WHERE website_id=$1::uuid', site),
+      ).toHaveLength(1);
+    } finally {
+      await observer.end();
+    }
+  });
+  it.each(['epoch', 'mode', 'deleted'])(
+    'rechecks %s after an unlocked retained-history boundary read',
+    async change => {
+      const transaction = rollupDatabase.analysisTransaction;
+      let changed = false;
+      const spy = vi
+        .spyOn(rollupDatabase, 'analysisTransaction')
+        .mockImplementation((work, isolation) =>
+          transaction(
+            tx =>
+              work(
+                new Proxy(tx, {
+                  get(target, property) {
+                    if (property !== '$queryRawUnsafe') return Reflect.get(target, property);
+                    return async (statement: string, ...values: unknown[]) => {
+                      const rows = await target.$queryRawUnsafe(statement, ...values);
+                      if (
+                        !changed &&
+                        statement.includes('SELECT min(at) AS starts,max(at) AS ends')
+                      ) {
+                        changed = true;
+                        if (change === 'epoch')
+                          await sql(
+                            'UPDATE liekan_analysis_site SET epoch=epoch+1 WHERE website_id=$1::uuid',
+                            site,
+                          );
+                        else if (change === 'mode')
+                          await sql(
+                            "UPDATE liekan_analysis_site SET mode='disabled' WHERE website_id=$1::uuid",
+                            site,
+                          );
+                        else
+                          await sql(
+                            'UPDATE website SET deleted_at=clock_timestamp() WHERE website_id=$1::uuid',
+                            site,
+                          );
+                      }
+                      return rows;
+                    };
+                  },
+                }),
+              ),
+            isolation,
+          ),
+        );
+      await bootstrapAnalysisHistory(Date.now(), site);
+      expect(changed).toBe(true);
+      expect(
+        await q('SELECT id FROM liekan_analysis_build WHERE website_id=$1::uuid', site),
+      ).toHaveLength(0);
+      expect(
+        (
+          await q('SELECT archive_epoch FROM liekan_analysis_site WHERE website_id=$1::uuid', site)
+        )[0].archive_epoch,
+      ).toBeNull();
+      spy.mockRestore();
+      if (change === 'epoch') {
+        await bootstrapAnalysisHistory(Date.now(), site);
+        expect(
+          (
+            await q(
+              'SELECT epoch,archive_epoch FROM liekan_analysis_site WHERE website_id=$1::uuid',
+              site,
+            )
+          )[0],
+        ).toMatchObject({ epoch: 2n, archive_epoch: 2n });
+        expect(
+          await q('SELECT id FROM liekan_analysis_build WHERE website_id=$1::uuid', site),
+        ).toHaveLength(1);
+      }
+    },
+  );
   it('automatically registers the retained history once per site epoch', async () => {
     await bootstrapAnalysisHistory(Date.now(), site);
     const [state] = await q(

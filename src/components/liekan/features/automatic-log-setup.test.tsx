@@ -1,9 +1,10 @@
-import { StrictMode } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { StrictMode } from 'react';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { AutomaticLogSetup } from './AutomaticLogSetup';
 import { LiekanLocaleContext } from '@/lib/liekan/i18n/client';
+import { AutomaticLogSetup } from './AutomaticLogSetup';
+
 const mocks = vi.hoisted(() => ({
   api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), del: vi.fn() },
   notify: vi.fn(),
@@ -226,19 +227,102 @@ it('distinguishes collector connection, reception, processing and no AI matches'
         primary: true,
         lastHeartbeatAt: new Date().toISOString(),
         lastReceivedAt: new Date().toISOString(),
-        lastProcessedAt: null,
+        lastProcessedAt: new Date().toISOString(),
+        latestBatch: {
+          receivedAt: new Date().toISOString(),
+          state: 'processing',
+          expected: 20,
+          processed: 5,
+          inserted: 5,
+          conflicts: 0,
+        },
         backlog: 1,
         health: { errorCode: 'format-error' },
       },
     ],
   });
   expect(screen.getByText(/采集服务：已连接/)).toHaveTextContent(
-    '真实日志：已接收 · 处理：等待处理',
+    '真实日志：已接收 · 最新批次：处理中（5/20 条）',
   );
   expect(screen.getByText(/本站 AI 蜘蛛匹配/)).toHaveTextContent(
     '日志已收到，暂未匹配到 AI 蜘蛛请求。',
   );
   expect(screen.getByText(/存在无法识别的日志行/)).toBeVisible();
+});
+
+it.each([
+  ['registered', 0, 0, '已登记，等待入队'],
+  ['queued', 0, 0, '已入队'],
+  ['published', 20, 0, '已发布，可查询'],
+  ['failed', 18, 2, '处理失败 · 冲突 2 条'],
+] as const)(
+  'shows the latest batch state %s independently of source history',
+  (state, inserted, conflicts, expected) => {
+    const receivedAt = new Date().toISOString();
+    mount('server', {
+      ...status,
+      sources: [
+        {
+          id: 'source',
+          kind: 'server',
+          domain: 'example.com',
+          state: 'active',
+          lastReceivedAt: receivedAt,
+          lastProcessedAt: receivedAt,
+          backlog: 0,
+          health: {},
+          latestBatch: {
+            receivedAt,
+            state,
+            expected: 20,
+            processed: inserted + conflicts,
+            inserted,
+            conflicts,
+          },
+        },
+      ],
+    });
+    expect(screen.getByText(/最新批次/)).toHaveTextContent(expected);
+  },
+);
+it('follows an in-flight batch until it is published', async () => {
+  vi.useFakeTimers();
+  try {
+    const receivedAt = new Date().toISOString();
+    const source = {
+      id: 'source',
+      kind: 'server',
+      domain: 'example.com',
+      state: 'active',
+      backlog: 1,
+      health: {},
+      latestBatch: {
+        receivedAt,
+        state: 'queued',
+        expected: 20,
+        processed: 0,
+        inserted: 0,
+        conflicts: 0,
+      },
+    };
+    mocks.api.get.mockResolvedValue({
+      sources: [
+        {
+          ...source,
+          backlog: 0,
+          latestBatch: { ...source.latestBatch, state: 'published', processed: 20, inserted: 20 },
+        },
+      ],
+    });
+    mount('server', { ...status, sources: [source] });
+    expect(screen.getByText('已入队')).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(screen.getByText('已发布，可查询')).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(mocks.api.get).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 it.each([
   ['zh-CN', /缺少 Refresh Token 授权类型/],
@@ -271,7 +355,6 @@ it.each([
   expect(screen.getByRole('alert')).toHaveTextContent(message);
   expect(screen.getByRole('alert')).toHaveTextContent(/1 hour|1 小时/);
 });
-
 it('hides the refresh-grant warning when Cloudflare issued a refresh token', () => {
   mount('cloudflare', {
     ...status,
@@ -289,7 +372,6 @@ it('hides the refresh-grant warning when Cloudflare issued a refresh token', () 
   });
   expect(screen.queryByText(/Refresh Token/)).not.toBeInTheDocument();
 });
-
 it('warns before zone confirmation when finalize received no refresh token', async () => {
   mocks.query = { flow: 'a-flow' };
   mocks.api.post.mockResolvedValue({
@@ -301,7 +383,6 @@ it('warns before zone confirmation when finalize received no refresh token', asy
   expect(await screen.findByRole('alert')).toHaveTextContent(/缺少 Refresh Token 授权类型/);
   expect(screen.getByRole('alert')).toHaveTextContent(/重新授权/);
 });
-
 it('requires domain and fee confirmation before completing Cloudflare authorization', async () => {
   mocks.query = { flow: 'a-flow' };
   mocks.api.post.mockResolvedValue({
@@ -414,4 +495,43 @@ it('treats omitted legacy checks as unverified and keeps runtime readiness autho
   expect(screen.getByText(/尚未返回逐项检查结果/)).toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: '重新检查配置' }));
   expect(await screen.findByText(/接收服务已就绪/)).toBeVisible();
+});
+it('offers manual deployment with a one-time pairing code when installer assets are absent', async () => {
+  mocks.api.post.mockResolvedValueOnce({
+    manual: true,
+    websiteId: site,
+    url: 'https://stats.example.com',
+    pairingCode: 'c'.repeat(43),
+    expiresAt: new Date(Date.now() + 600000).toISOString(),
+  });
+  mount('server', {
+    ...status,
+    capabilities: { server: false, cloudflare: false },
+    availability: {
+      server: {
+        available: false,
+        reason: '采集器部署包尚未准备完成',
+        runtimes: { docker: false, systemd: false },
+        checks: [
+          { id: 'public-url', state: 'ready' },
+          { id: 'queue', state: 'ready' },
+          { id: 'worker', state: 'ready' },
+          { id: 'agent-package', state: 'missing' },
+        ],
+      },
+    },
+  });
+  fireEvent.click(screen.getByText('手动部署（自带部署包）'));
+  fireEvent.click(screen.getByRole('button', { name: '生成一次性配对码（手动部署）' }));
+  await waitFor(() =>
+    expect(mocks.api.post).toHaveBeenCalledWith(
+      `/liekan/websites/${site}/log-sources/server/pairing`,
+      { manual: true },
+    ),
+  );
+  expect(await screen.findByText(/LIEKAN_PUBLIC_URL=https:\/\/stats\.example\.com/)).toBeVisible();
+  expect(screen.getByText(/LIEKAN_WEBSITE_ID=5b4c0de0-6c47-5b51-8f53-11e5e8c79001/)).toBeVisible();
+  expect(screen.getByText(/LIEKAN_PAIRING_CODE=c{43}/)).toBeVisible();
+  // The guided one-shot command stays gated while the manual kit path works.
+  expect(screen.queryByRole('button', { name: '生成一次安装命令' })).not.toBeInTheDocument();
 });

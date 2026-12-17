@@ -1,6 +1,6 @@
 # GEOInflow
 
-[English](README.md) | **简体中文**
+[English](README.md) | **简体中文** | [日本語](README.ja.md)
 
 面向 GEO 的自托管网站与 AI 爬虫分析系统。
 
@@ -97,7 +97,23 @@ flowchart LR
 
 ## 快速部署
 
-准备已启动的 Docker Engine / Docker Desktop、Docker Compose V2，以及可访问镜像和依赖下载源的网络。在取得源码并进入项目根目录后执行：
+新装 ClickHouse 版时，在仓库根目录将 `env.example` 复制为 `.env`，填入四个独立的随机密钥，再运行以下命令。[配置与升级说明](docs/warehouse.md#新安装与应用升级)
+
+```sh
+docker compose up -d
+```
+
+从源码安装的实例在同一目录更新：
+
+```sh
+git pull --ff-only && docker compose up -d
+```
+
+Compose 从源码构建镜像，在容器内执行迁移，并在初始化成功后启动应用和 worker。用 `docker compose ps` 查看状态。已有 PostgreSQL 版的迁移方式见 [ClickHouse 安装、迁移与运行](docs/warehouse.md)。
+
+### PostgreSQL 版
+
+准备已启动的 Docker Engine / Docker Desktop、Docker Buildx、支持 `build --builder` 的 Docker Compose，以及可访问镜像和依赖下载源的网络。源码构建要求 Docker 总内存至少 **6 GiB、当前可用内存至少 6 GiB**，建议 **8 GiB 或以上、2 个 CPU 或以上**。部署构建上限为 **1 核 CPU、5 GiB 内存**，单核机器使用半核。可先运行 `sh scripts/liekan-deploy.sh --check`；详细要求与运行容量说明见 [部署指南](docs/deployment.md#环境要求)。在取得源码并进入项目根目录后执行：
 
 ```sh
 sh scripts/liekan-deploy.sh
@@ -137,6 +153,7 @@ docker compose -f docker-compose.liekan.yml exec app node scripts/liekan-seed-de
 - 浏览采集默认采用无 Cookie 方式；可选录制、事件属性及业务接入需按自己的数据范围配置。
 - AI 分析默认关闭，启用后由用户选择模型连接与网站资料，数据发送范围见 [AI 配置器](docs/ai.md)。
 - GEO 权重为 Beta，基于最近 30 个完整自然日内具备既定证据的 AI 内容访问计算，提供公式、依据和限制。[权重说明](docs/geo-weight.md)列出固定政策与适用范围。
+- 可选 [ClickHouse 历史日志分析](docs/clickhouse-analytics.md) 承担已验证的历史聚合，PostgreSQL 继续保存原始数据和事务状态。
 - GEO 扩展、补充旅程、完整导出及统计加速主要面向 PostgreSQL。保留的 ClickHouse、链接和像素入口按各自已有协议工作，不能据此推定全部 GEO 扩展均已支持。
 - 服务器自动采集需要公网 HTTPS、接收密钥与已签名安装资产；Cloudflare 接入另需 OAuth、权限与相应产品能力。
 - 搜索曝光、实际排名、模型回答引用、训练入库和正文完成率需要额外数据。当前项目提供的观察与评分范围见详细文档。

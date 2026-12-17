@@ -11,6 +11,8 @@ const {
   findFirstMock,
   shareFindFirstMock,
   lockMock,
+  warehouseMock,
+  warehouseDeleteMock,
 } = vi.hoisted(() => ({
   transactionMock: vi.fn(),
   redisDelMock: vi.fn(),
@@ -21,6 +23,16 @@ const {
   findFirstMock: vi.fn(),
   shareFindFirstMock: vi.fn(),
   lockMock: vi.fn(),
+  warehouseMock: vi.fn(() => false),
+  warehouseDeleteMock: vi.fn(),
+}));
+
+vi.mock('@/lib/liekan/warehouse/runtime', () => ({
+  warehouseIntakeEnabled: warehouseMock,
+  warehouseEnabled: warehouseMock,
+}));
+vi.mock('@/lib/liekan/upstream/warehouse-lifecycle', () => ({
+  deleteWarehouseStatistics: warehouseDeleteMock,
 }));
 
 vi.mock('@/lib/liekan/upstream/ai-lifecycle', () => ({ clearAiWebsiteInTransaction: vi.fn() }));
@@ -83,13 +95,11 @@ function createDeleteTx(calls: string[]) {
         calls.push('eventData');
       }),
     },
-    $executeRawUnsafe: vi.fn<(sql: string, ...values: unknown[]) => Promise<number>>(async () => {
+    $executeRawUnsafe: vi.fn(async (_sql: string) => {
       calls.push('rawSql');
       return 0;
     }),
-    $queryRawUnsafe: vi.fn<(sql: string, arg?: string) => Promise<{ name: string }[]>>(
-      async () => [],
-    ),
+    $queryRawUnsafe: vi.fn(async (_sql: string, _arg?: string): Promise<{ name: string }[]> => []),
     sessionData: {
       deleteMany: vi.fn(async () => {
         calls.push('sessionData');
@@ -220,6 +230,8 @@ describe('website delete dependencies', () => {
     resetLiekanMock.mockReset();
     stopWebsiteSourcesMock.mockReset();
     lockMock.mockReset();
+    warehouseMock.mockReset().mockReturnValue(false);
+    warehouseDeleteMock.mockReset().mockResolvedValue(undefined);
     delete process.env.CLOUD_MODE;
     process.env.DATABASE_URL = 'postgresql://user:pass@localhost:5432/umami?schema=public';
     lockMock.mockImplementation(async () => {
@@ -232,7 +244,7 @@ describe('website delete dependencies', () => {
       activeCalls.push('stop');
     });
     transactionMock.mockImplementation(async (work, options) => {
-      expect(options).toEqual({ timeout: 30000 });
+      expect(options).toEqual({ timeout: 600000, maxWait: 10000 });
       activeCalls = [];
       const tx = createDeleteTx(activeCalls);
       tx.$executeRawUnsafe.mockImplementation(async (sql: string) => {
@@ -273,7 +285,16 @@ describe('website delete dependencies', () => {
     );
   }
 
-  test('deleteWebsite batches dependent rows before the website row transaction', async () => {
+  test('keeps the authority lock and every deleting batch in one transaction', async () => {
+    const identity = { userId: 'owner-1' };
+    await resetWebsite('website-1', identity);
+    expect(transactionMock).toHaveBeenCalledTimes(1);
+    expect(steps[0]).toBe('lock');
+    expect(finalTransaction()?.sql.some(sql => sql.includes('LIMIT 5000'))).toBe(true);
+    expect(lockMock).toHaveBeenCalledWith(expect.anything(), 'website-1', identity);
+  });
+
+  test('deleteWebsite batches dependent rows before changing the website row', async () => {
     await deleteWebsite('website-1');
     const sql = batchSql();
     const safety = sql.findIndex(statement => statement.includes('event_data.website_event_id'));
@@ -354,24 +375,14 @@ describe('website delete dependencies', () => {
     );
   });
 
-  test('retries the committed purge when the final transaction times out', async () => {
-    let commits = 0;
+  test('propagates final failure without independently committing or retrying purge batches', async () => {
     onWebsiteDelete = () => {
-      commits += 1;
-      if (commits === 1)
-        throw Object.assign(new Error('interactive transaction timeout'), { code: 'P2028' });
-    };
-    await deleteWebsite('website-1');
-    expect(commits).toBe(2);
-    expect(transactions.filter(tx => tx.calls.includes('websiteDelete'))).toHaveLength(2);
-
-    commits = 0;
-    transactions = [];
-    onWebsiteDelete = () => {
-      throw Object.assign(new Error('interactive transaction timeout'), { code: 'P2028' });
+      throw Object.assign(new Error('transaction failure'), { code: 'P2028' });
     };
     await expect(deleteWebsite('website-1')).rejects.toMatchObject({ code: 'P2028' });
-    expect(transactions.filter(tx => tx.calls.includes('websiteDelete'))).toHaveLength(5);
+    expect(transactionMock).toHaveBeenCalledTimes(1);
+    expect(redisDelMock).not.toHaveBeenCalled();
+    expect(transactions[0].sql.some(sql => sql.includes('LIMIT 5000'))).toBe(true);
   });
 
   test('resetWebsite checks write access before batched deletes and then resets the row', async () => {
@@ -415,4 +426,33 @@ describe('website delete dependencies', () => {
     expect(resetLiekanMock).not.toHaveBeenCalled();
     expect(finalTransaction()).toBeUndefined();
   });
+
+  test.each(['reset', 'website'] as const)(
+    'warehouse %s retains the durable lifecycle and actor identity without legacy PG purge',
+    async scope => {
+      warehouseMock.mockReturnValue(true);
+      findUniqueMock.mockResolvedValue({ id: 'website-1' });
+      const identity = { userId: 'owner-1' };
+      const run = scope === 'reset' ? resetWebsite : deleteWebsite;
+      await expect(run('website-1', identity)).resolves.toEqual({ id: 'website-1' });
+      expect(warehouseDeleteMock).toHaveBeenCalledWith('website-1', scope, identity);
+      expect(transactionMock).not.toHaveBeenCalled();
+      expect(resetLiekanMock).not.toHaveBeenCalled();
+      expect(stopWebsiteSourcesMock).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each(['reset', 'website'] as const)(
+    'warehouse %s denial never falls through to legacy cleanup or changes cache',
+    async scope => {
+      warehouseMock.mockReturnValue(true);
+      warehouseDeleteMock.mockRejectedValue(new Error('Permission revoked'));
+      process.env.CLOUD_MODE = '1';
+      const run = scope === 'reset' ? resetWebsite : deleteWebsite;
+      await expect(run('website-1', { userId: 'owner-1' })).rejects.toThrow('Permission revoked');
+      expect(transactionMock).not.toHaveBeenCalled();
+      expect(redisDelMock).not.toHaveBeenCalled();
+      expect(redisSetMock).not.toHaveBeenCalled();
+    },
+  );
 });

@@ -1,35 +1,16 @@
 import { createHash } from 'node:crypto';
+import { storageHistorySiteAllowedSql } from './storage-capacity';
 
 export const ANALYSIS_ROLLUP_VERSION = 'analysis-rollups-v4';
 export const ANALYSIS_CHUNK_SIZE = 2000;
-export const DEFAULT_ANALYSIS_SITE_LIMIT = 4 * 1024 ** 3;
-export const DEFAULT_ANALYSIS_GLOBAL_LIMIT = 8 * 1024 ** 3;
-
-function parsePositiveByteLimit(value: string | undefined, fallback: number): number {
-  if (typeof value !== 'string') return fallback;
-  const trimmed = value.trim();
-  if (!/^\d+$/.test(trimmed)) return fallback;
-  const parsed = Number(trimmed);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
-}
-
-export function getAnalysisSiteLimit(
-  env: Record<string, string | undefined> = process.env,
-): number {
-  return parsePositiveByteLimit(env.LIEKAN_ANALYSIS_SITE_LIMIT_BYTES, DEFAULT_ANALYSIS_SITE_LIMIT);
-}
-
-export function getAnalysisGlobalLimit(
-  env: Record<string, string | undefined> = process.env,
-): number {
-  return parsePositiveByteLimit(
-    env.LIEKAN_ANALYSIS_GLOBAL_LIMIT_BYTES,
-    DEFAULT_ANALYSIS_GLOBAL_LIMIT,
-  );
-}
-
-export const ANALYSIS_SITE_LIMIT = getAnalysisSiteLimit();
-export const ANALYSIS_GLOBAL_LIMIT = getAnalysisGlobalLimit();
+export {
+  ANALYSIS_GLOBAL_LIMIT,
+  ANALYSIS_SITE_LIMIT,
+  DEFAULT_ANALYSIS_GLOBAL_LIMIT,
+  DEFAULT_ANALYSIS_SITE_LIMIT,
+  getAnalysisGlobalLimit,
+  getAnalysisSiteLimit,
+} from './analysis-storage-limits';
 /** Keep today's short recovery units ahead of retained history within each site. */
 export const analysisBuildPrioritySql = `CASE
  WHEN b.actor_id IS NULL AND NOT b.automatic_history
@@ -41,8 +22,11 @@ export const analysisBuildPrioritySql = `CASE
 export const analysisBuildWaitingSql = {
   incremental: `(SELECT min(b.updated_at) FROM liekan_analysis_build b JOIN liekan_analysis_site s ON s.website_id=b.website_id AND s.epoch=b.epoch
     WHERE s.mode='live' AND (b.actor_id IS NULL AND NOT b.automatic_history) AND b.status IN('queued','running') AND b.next_attempt_at<=clock_timestamp() AND (b.lease_until IS NULL OR b.lease_until<=clock_timestamp()))`,
-  history: `(SELECT min(b.created_at) FROM liekan_analysis_build b JOIN liekan_analysis_site s ON s.website_id=b.website_id AND s.epoch=b.epoch
+  history: (
+    globalAllowed: boolean,
+  ) => `(SELECT min(b.created_at) FROM liekan_analysis_build b JOIN liekan_analysis_site s ON s.website_id=b.website_id AND s.epoch=b.epoch
     WHERE s.mode='live' AND (b.actor_id IS NOT NULL OR b.automatic_history) AND b.status IN('queued','running') AND b.next_attempt_at<=clock_timestamp() AND (b.lease_until IS NULL OR b.lease_until<=clock_timestamp())
+    AND ${globalAllowed ? storageHistorySiteAllowedSql : 'false'}
     AND NOT EXISTS(SELECT 1 FROM liekan_history_repair_run WHERE status IN('queued','scanning','preparing','running','validating')))`,
 };
 export type AnalysisFamily = 'log' | 'visit';
@@ -69,6 +53,13 @@ export interface AnalysisBuildDto {
   updatedAt: string;
 }
 export interface AnalysisStatusDto {
+  warmup?: {
+    unregistered?: number;
+    expected: number;
+    ready: number;
+    preparing: number;
+    oldestPendingAt: string | null;
+  };
   websiteId: string;
   supported: boolean;
   mode: 'live' | 'disabled';
@@ -122,6 +113,9 @@ export interface AnalysisVisitPopulationInput {
   halfOpen?: boolean;
 }
 export interface AnalysisLogResult {
+  counts?: import('./log-statistics').LogStatistics;
+  /** Internal cursor population identity; requested explicitly by the log reader. */
+  classificationSet?: string;
   summary: {
     requests: number;
     ai: number;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFile, readdir } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { sqlStatements } from '../../scripts/liekan-sql-statements.mjs';
 
@@ -53,9 +53,19 @@ try {
         `${path}/${file}${path.startsWith('prisma') ? '/migration.sql' : ''}`,
         'utf8',
       );
-      await db.query('BEGIN');
-      for (const statement of sqlStatements(text)) await db.query(statement);
-      await db.query('COMMIT');
+      const statements = sqlStatements(text);
+      if (/\bCONCURRENTLY\b/i.test(text)) {
+        for (const statement of statements) await db.query(statement);
+      } else {
+        await db.query('BEGIN');
+        try {
+          for (const statement of statements) await db.query(statement);
+          await db.query('COMMIT');
+        } catch (error) {
+          await db.query('ROLLBACK').catch(() => {});
+          throw error;
+        }
+      }
     }
   }
   await test('upgrade fences old workers while retaining active and rollback generations', async () => {
@@ -152,10 +162,7 @@ try {
     const all = await db.query(
       'SELECT event_id::text FROM liekan_effective_website_event ORDER BY event_id',
     );
-    assert.deepEqual(
-      all.rows.map(r => r.event_id).sort(),
-      [linkEvent, pixelEvent].sort(),
-    );
+    assert.deepEqual(all.rows.map(r => r.event_id).sort(), [linkEvent, pixelEvent].sort());
   });
   await test('raw policy cannot bring known automation or server producers into browser population', async () => {
     await db.query(
@@ -298,11 +305,20 @@ try {
     );
   });
   await test('unknown classification cannot receive visit exclusion authority from identity inputs alone', async () => {
-    await db.query(`UPDATE liekan_event_quality SET classification='unknown' WHERE website_id=$1 AND created_at>$2::timestamptz-interval '5 minutes' AND created_at<=$2`, [website, windowEnd]);
+    await db.query(
+      `UPDATE liekan_event_quality SET classification='unknown' WHERE website_id=$1 AND created_at>$2::timestamptz-interval '5 minutes' AND created_at<=$2`,
+      [website, windowEnd],
+    );
     try {
-      await assert.rejects(() => preview('0'), (e: any) => e.status === 409);
+      await assert.rejects(
+        () => preview('0'),
+        (e: any) => e.status === 409,
+      );
     } finally {
-      await db.query(`UPDATE liekan_event_quality SET classification='browser' WHERE website_id=$1 AND created_at>$2::timestamptz-interval '5 minutes' AND created_at<=$2`, [website, windowEnd]);
+      await db.query(
+        `UPDATE liekan_event_quality SET classification='browser' WHERE website_id=$1 AND created_at>$2::timestamptz-interval '5 minutes' AND created_at<=$2`,
+        [website, windowEnd],
+      );
     }
   });
   await test('preview freezes 40 explicit events and leaves metrics unchanged', async () => {

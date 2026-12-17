@@ -1,11 +1,4 @@
 'use client';
-import { browserPopulationSchema } from '../contracts/browser-population';
-import {
-  analysisAsyncPath,
-  followAnalysisJob,
-  waitForAnalysisAdmission,
-  waitForAnalysisVisibility,
-} from './analysis-query-client';
 import type { QueryClient } from '@tanstack/react-query';
 import { getApiUrl } from '@/lib/api-url';
 import { getClientAuthToken, removeClientAuthToken, setClientAuthToken } from '@/lib/client';
@@ -13,10 +6,19 @@ import { DATE_RANGE_CONFIG, LOCALE_CONFIG, THEME_CONFIG, TIMEZONE_CONFIG } from 
 import { consumeReturnUrl } from '@/lib/return-url';
 import { getItem, setItem } from '@/lib/storage';
 import { setLocale, setTimezone, setUser, useApp } from '@/store/app';
+import { browserPopulationSchema } from '../contracts/browser-population';
 import type { ExportFrame, ExportRequest } from '../contracts/exports';
 import { isReportOwnedBy } from '../contracts/query';
 import type { WebsiteSummary } from '../contracts/website-summary';
+import { reportPreparingSchema } from '../contracts/report-status';
 import { defaultLiekanLocale, isLiekanLocale, readLocaleCookie } from '../i18n/locale';
+import {
+  analysisAsyncPath,
+  followAnalysisJob,
+  waitForAnalysisAdmission,
+  waitForAnalysisVisibility,
+  waitForScheduledOverview,
+} from './analysis-query-client';
 import { aggregateRequestResources, isAggregateRequest } from './cache-policy';
 import { clientCatalogVersion } from './catalog-client';
 import {
@@ -28,8 +30,10 @@ import {
   rememberResponseFreshness,
 } from './client-freshness';
 import { RequestPool, browserReads as reads } from './request-pool';
+
 // Keep initial task submissions within the server's per-consumer active quota.
 const analysisReads = new RequestPool(2);
+const websiteSummaryReads = new RequestPool(3);
 export async function streamFeatureExport(
   websiteId: string,
   body: ExportRequest,
@@ -52,7 +56,7 @@ export async function streamFeatureExport(
     },
   );
   if (!response.ok) {
-    let data = await response.json().catch(() => null);
+    const data = await response.json().catch(() => null);
     throw new FeatureApiError(
       data?.error?.message || `导出失败 (${response.status})`,
       response.status,
@@ -74,6 +78,15 @@ export async function streamFeatureExport(
         if (!line) continue;
         const frame: ExportFrame = JSON.parse(line);
         if (frame.type === 'error') throw new FeatureApiError(frame.message, frame.status);
+        if (frame.type === 'file' && frame.downloadUrl) {
+          if (
+            !/^\/api\/liekan\/websites\/[a-f0-9-]{36}\/exports\/[a-f0-9-]{36}$/.test(
+              frame.downloadUrl,
+            )
+          )
+            throw new FeatureApiError('导出下载地址无效', 500);
+          frame.downloadUrl = getApiUrl(frame.downloadUrl.slice('/api'.length));
+        }
         if (frame.type === 'complete') complete = true;
         onFrame(frame);
       }
@@ -140,7 +153,11 @@ export async function featureRequest<T = any>(
   signal?: AbortSignal,
   shareToken?: string,
   tokenOverride?: string,
-  options?: { priority?: 'foreground' | 'prefetch'; onPrevious?: (value: unknown) => void },
+  options?: {
+    priority?: 'foreground' | 'prefetch';
+    onPrevious?: (value: unknown) => void;
+    waitForResult?: boolean;
+  },
 ): Promise<T> {
   const url = new URL(getApiUrl(path), window.location.origin);
   const aggregate = method === 'GET' && isAggregateRequest(path, params);
@@ -158,6 +175,12 @@ export async function featureRequest<T = any>(
   if (aggregate && context?.refresh) url.searchParams.set('refresh', '1');
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (!shareToken && aggregate && analysisAsyncPath(path, params)) headers.Prefer = 'respond-async';
+  if (
+    !shareToken &&
+    headers.Prefer === 'respond-async' &&
+    /^\/liekan\/websites\/[^/]+\/(?:page-report|log-count|log-summary)$/.test(path)
+  )
+    headers['X-Liekan-View'] = crypto.randomUUID();
   if (shareToken) {
     headers['x-umami-share-token'] = shareToken;
     headers['x-umami-share-context'] = '1';
@@ -177,26 +200,52 @@ export async function featureRequest<T = any>(
     signal?.throwIfAborted();
   }
   const load = async (requestSignal?: AbortSignal, idleResume = -Infinity): Promise<any> => {
+    const attemptHeaders = { ...headers };
+    if (attemptHeaders['X-Liekan-View'] && idleResume !== -Infinity)
+      attemptHeaders['X-Liekan-View'] = crypto.randomUUID();
     let startedAt = monotonicNow();
     const send = () => {
       startedAt = monotonicNow();
       return fetch(url, {
         method,
-        headers,
+        headers: attemptHeaders,
         signal: requestSignal,
         cache: 'no-store',
         ...(method !== 'GET' && params && { body: JSON.stringify(params) }),
       });
     };
     let response = await send();
+    if (response.status === 202 && options?.waitForResult === false) {
+      const accepted = await response.json();
+      // The server validates ownership and the control version of a previous result.
+      if (accepted.previousResult) return accepted.previousResult;
+      return reportPreparingSchema.parse({
+        status: 'preparing',
+        analysisJob: accepted.analysisJob,
+      });
+    }
+    if (
+      attemptHeaders.Prefer === 'respond-async' &&
+      params?.resource === 'overview' &&
+      response.status === 202 &&
+      response.headers.get('X-Liekan-Read-Path') === 'scheduled'
+    ) {
+      response = await waitForScheduledOverview(response, send, retryAfter, requestSignal);
+      if (!response)
+        throw new FeatureApiError('数据仍在读取，请稍后重试', 503, 'warehouse-overview-pending');
+    }
     let data = await response.json().catch(() => null);
     if (
-      headers.Prefer === 'respond-async' &&
+      attemptHeaders.Prefer === 'respond-async' &&
       response.status === 429 &&
+      options?.waitForResult !== false &&
       data?.error?.code === 'analysis-concurrency-limited'
     ) {
       const websiteId = /\/websites\/([^/]+)\//.exec(path)?.[1];
-      response = await waitForAnalysisAdmission(websiteId, send, requestSignal);
+      response = await waitForAnalysisAdmission(websiteId, send, requestSignal, {
+        initialResponse: response,
+        retryAfter,
+      });
       data = await response.json().catch(() => null);
     }
     if (!response.ok)
@@ -207,7 +256,7 @@ export async function featureRequest<T = any>(
         data?.error,
         retryAfter(response),
       );
-    if (response.status === 202 && headers.Prefer === 'respond-async') {
+    if (response.status === 202 && attemptHeaders.Prefer === 'respond-async') {
       try {
         const result = await followAnalysisJob(data, {
           signal: requestSignal,
@@ -223,21 +272,47 @@ export async function featureRequest<T = any>(
             );
             options?.onPrevious?.(value);
           },
-          fetchJob: taskPath =>
-            fetch(new URL(getApiUrl(taskPath), window.location.origin), {
+          ...(attemptHeaders['X-Liekan-View']
+            ? {
+                releaseJob: (taskPath: string) =>
+                  fetch(new URL(getApiUrl(taskPath), window.location.origin), {
+                    method: 'DELETE',
+                    keepalive: true,
+                    cache: 'no-store',
+                    headers: Object.fromEntries(
+                      Object.entries(attemptHeaders).filter(([key]) => key !== 'Prefer'),
+                    ),
+                  }),
+              }
+            : {}),
+          fetchJob: taskPath => {
+            const taskUrl = new URL(getApiUrl(taskPath), window.location.origin);
+            if (
+              params?.resource === 'overview' &&
+              /\/overview-jobs\/[^/]+\/result$/.test(taskPath)
+            ) {
+              for (const key of ['tp_topBody', 'tp_visitorTopBody', 'overviewVersion']) {
+                if (params[key] != null) taskUrl.searchParams.set(key, String(params[key]));
+              }
+            }
+            return fetch(taskUrl, {
               headers: Object.fromEntries(
-                Object.entries(headers).filter(([key]) => key !== 'Prefer'),
+                Object.entries(attemptHeaders).filter(([key]) => key !== 'Prefer'),
               ),
               signal: requestSignal,
               cache: 'no-store',
-            }),
+            });
+          },
         });
         response = result.response;
         data = result.data;
         startedAt = result.startedAt;
       } catch (error) {
         // A visible reader can replace a parked handle; rapid repeated failures remain bounded.
-        if ((error as any)?.code !== 'analysis-idle' || Date.now() - idleResume < 120000)
+        if (
+          (error as any)?.code !== 'analysis-idle' ||
+          (!(error as any)?.visibilitySuspended && Date.now() - idleResume < 120000)
+        )
           throw error;
         await waitForAnalysisVisibility(requestSignal);
         return load(requestSignal, Date.now());
@@ -254,10 +329,19 @@ export async function featureRequest<T = any>(
       );
     return data;
   };
+  const readPool =
+    headers.Prefer === 'respond-async'
+      ? analysisReads
+      : path === '/liekan/websites/summary'
+        ? websiteSummaryReads
+        : reads;
   try {
     const data = await (method === 'GET'
-      ? (headers.Prefer === 'respond-async' ? analysisReads : reads).read(
-          JSON.stringify([url.href, headers]),
+      ? readPool.read(
+          JSON.stringify([
+            url.href,
+            Object.fromEntries(Object.entries(headers).filter(([key]) => key !== 'X-Liekan-View')),
+          ]),
           load,
           signal,
           options?.priority ?? context?.priority,
@@ -276,7 +360,11 @@ export const featureApi = {
     path: string,
     params?: Record<string, any>,
     signal?: AbortSignal,
-    options?: { priority?: 'foreground' | 'prefetch'; onPrevious?: (value: unknown) => void },
+    options?: {
+      priority?: 'foreground' | 'prefetch';
+      onPrevious?: (value: unknown) => void;
+      waitForResult?: boolean;
+    },
   ) => featureRequest<T>('GET', path, params, signal, undefined, undefined, options),
   post: <T = any>(path: string, body?: Record<string, any>, signal?: AbortSignal) =>
     featureRequest<T>('POST', path, body, signal),

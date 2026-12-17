@@ -1,17 +1,16 @@
 'use client';
-import { useLiekanI18n } from '@/lib/liekan/i18n/client';
-
-import { useTaskPolling } from '@/lib/liekan/contracts/manual-refresh';
 import { useEffect, useRef, useState } from 'react';
 import {
-  logPublicOrigin,
   type InstallationStatus,
   type LogCapability,
   type LogSetupCheckId,
+  logPublicOrigin,
 } from '@/lib/liekan/contracts/installation';
+import { useTaskPolling } from '@/lib/liekan/contracts/manual-refresh';
+import { useLiekanI18n } from '@/lib/liekan/i18n/client';
+import styles from '@/styles/liekan/Installation.module.css';
 import { useFeature } from './context';
 import { Badge, Button, Code, Field, Form, LiekanDialog, Notice } from './ui';
-import styles from '@/styles/liekan/Installation.module.css';
 
 function RefreshGrantWarning() {
   const i18n = useLiekanI18n();
@@ -23,6 +22,7 @@ function RefreshGrantWarning() {
     </p>
   );
 }
+
 const setupLabels: Record<LogSetupCheckId, string> = {
   'public-url': '公网 HTTPS 地址',
   queue: '日志队列',
@@ -31,6 +31,42 @@ const setupLabels: Record<LogSetupCheckId, string> = {
   'cloudflare-oauth': 'Cloudflare 授权应用',
   'credentials-key': '凭据加密密钥',
 };
+
+function LatestLogBatch({
+  batch,
+}: {
+  batch: NonNullable<InstallationStatus['sources']>[number]['latestBatch'];
+}) {
+  const i18n = useLiekanI18n();
+  if (!batch) return i18n.text('暂无批次');
+  const status = {
+    registered: () => i18n.text('已登记，等待入队'),
+    queued: () => i18n.text('已入队'),
+    queue_unconfirmed: () => i18n.text('入队状态未确认'),
+    processing: () => i18n.text('处理中（{v0}/{v1} 条）', [batch.processed, batch.expected]),
+    published: () => i18n.text('已发布，可查询'),
+    processed: () =>
+      batch.expected === 0
+        ? i18n.text('没有有效日志')
+        : batch.inserted === 0
+          ? i18n.text('处理完成，无新增')
+          : i18n.text('已处理'),
+    failed: () => i18n.text('处理失败'),
+    cancelled: () => i18n.text('已取消'),
+  };
+  return (
+    <span title={new Date(batch.receivedAt).toLocaleString(i18n.locale)}>
+      {status[batch.state]()}
+      {batch.conflicts > 0 && (
+        <>
+          {' · '}
+          {i18n.text('冲突 {v0} 条', [batch.conflicts])}
+        </>
+      )}
+    </span>
+  );
+}
+
 function ReceiverSetupGuide({
   method,
   capability,
@@ -313,11 +349,17 @@ export function AutomaticLogSetup({
     pairingCode?: string;
   } | null>(null);
   const [deploymentCommand, setDeploymentCommand] = useState('');
+  const [manualPairing, setManualPairing] = useState<{
+    url: string;
+    pairingCode: string;
+    expiresAt: string;
+  } | null>(null);
   const scope = useRef('');
   scope.current = `${websiteId}:${method}:${runtime}`;
   useEffect(() => {
     setCommand(null);
     setDeploymentCommand('');
+    setManualPairing(null);
   }, [websiteId, method, runtime]);
   const [authorization, setAuthorization] = useState<string | null>(null);
   const [setupOpen, setSetupOpen] = useState(false);
@@ -356,7 +398,7 @@ export function AutomaticLogSetup({
   };
   const follow = useTaskPolling(
     `${websiteId}:${method}`,
-    sources.some(source => source.state === 'configuring'),
+    sources.some(source => source.state === 'configuring' || source.backlog > 0),
     async signal => {
       const result = await c.api.get<{ sources: InstallationStatus['sources'] }>(
         `/liekan/websites/${websiteId}/log-sources`,
@@ -444,6 +486,73 @@ export function AutomaticLogSetup({
                 )}
           </p>
         </div>
+      )}
+      {method === 'server' && (
+        <details>
+          <summary>{i18n.text('手动部署（自带部署包）')}</summary>
+          <div className="stack">
+            <p className="field-help">
+              {i18n.text(
+                '适用于不便使用一键安装命令的环境：将 liekan-agent-deploy 文件夹拷贝到日志服务器，填好 .env 后一条命令启动，容器首次启动自动完成配对。详细步骤见文件夹内 README。',
+              )}
+            </p>
+            <ol className="field-help">
+              <li>
+                {i18n.text(
+                  '构建机执行 pnpm liekan:build-agent 生成采集程序，将整个 liekan-agent-deploy 文件夹拷贝到日志服务器的非公开目录。',
+                )}
+              </li>
+              <li>
+                {i18n.text(
+                  '复制 .env.example 为 .env，填写日志目录、文件名与日志用户组 GID，并粘贴下方几行配置。',
+                )}
+              </li>
+              <li>
+                {i18n.text(
+                  '创建状态目录并启动：mkdir -p state && chown 65532:65532 state，然后执行 docker compose up -d --build。',
+                )}
+              </li>
+            </ol>
+            <Button
+              disabled={!manage || busy}
+              onClick={() =>
+                run(async () => {
+                  const requestedScope = scope.current;
+                  const data = await c.api.post(
+                    `/liekan/websites/${websiteId}/log-sources/server/pairing`,
+                    { manual: true },
+                  );
+                  if (!alive.current || scope.current !== requestedScope) return;
+                  setManualPairing(data);
+                })
+              }
+            >
+              {i18n.text('生成一次性配对码（手动部署）')}
+            </Button>
+            {manualPairing && (
+              <div className="stack">
+                <Code>{`LIEKAN_PUBLIC_URL=${manualPairing.url}\nLIEKAN_WEBSITE_ID=${websiteId}\nLIEKAN_PAIRING_CODE=${manualPairing.pairingCode}`}</Code>
+                <p className="field-help">
+                  {i18n.fragment('配对码失效时间：', false, true)}
+                  {new Date(manualPairing.expiresAt).toLocaleTimeString(i18n.locale)}。
+                  {i18n.text(
+                    '配对码 10 分钟内有效且只能使用一次；容器启动成功后即失效，可从 .env 删除。重启和升级无需重新生成。',
+                  )}
+                </p>
+                <Button
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(
+                      `LIEKAN_PUBLIC_URL=${manualPairing.url}\nLIEKAN_WEBSITE_ID=${websiteId}\nLIEKAN_PAIRING_CODE=${manualPairing.pairingCode}`,
+                    );
+                    c.notify('配对码已复制');
+                  }}
+                >
+                  {i18n.text('复制 .env 配置')}
+                </Button>
+              </div>
+            )}
+          </div>
+        </details>
       )}
       <div className="form-actions">
         {!available ? (
@@ -693,8 +802,8 @@ export function AutomaticLogSetup({
                 : i18n.text('等待连接')}{' '}
               {i18n.fragment('· 真实日志：', true, true)}
               {source.lastReceivedAt ? i18n.text('已接收') : i18n.text('等待接收')}
-              {i18n.fragment(' · 处理：', true, true)}
-              {source.lastProcessedAt ? i18n.text('已处理') : i18n.text('等待处理')}
+              {i18n.fragment(' · 最新批次：', true, true)}
+              <LatestLogBatch batch={source.latestBatch} />
               {i18n.fragment(' · 积压 ', true, true)}
               {source.backlog}
               {i18n.fragment(' 批', true, false)}
@@ -721,7 +830,9 @@ export function AutomaticLogSetup({
                     ? i18n.text('{v0} 次', [status.logs.ai.toLocaleString()])
                     : i18n.text('日志已收到，暂未匹配到 AI 蜘蛛请求。')
                   : source.lastReceivedAt
-                    ? i18n.text('日志已接收，等待处理后的匹配结果。')
+                    ? source.backlog > 0
+                      ? i18n.text('日志已接收，等待处理后的匹配结果。')
+                      : i18n.text('暂无数据')
                     : i18n.text('等待真实访问日志。')}
               </p>
             )}

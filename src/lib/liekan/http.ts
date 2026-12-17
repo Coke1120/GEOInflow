@@ -1,3 +1,4 @@
+import { warehouseTransient } from './warehouse/control-db';
 import { withPublishedRegistry } from './upstream/crawler-registry-context';
 import { getPublishedCatalog } from './crawlers/published';
 import { z } from 'zod';
@@ -32,60 +33,60 @@ export async function api(
   work: () => Promise<unknown>,
   headers: () => Record<string, string> = () => ({}),
   request?: Request,
+  useCatalog = true,
 ) {
-  return withQueryCacheHeaders(async () => {
-    try {
-      const requested = request?.headers.get('x-liekan-catalog-version');
-      if (requested && !z.uuid().safeParse(requested).success)
-        throw new LiekanError('目录版本无效', 400);
-      const pinned =
-        request &&
-        (request.method === 'GET' || /\/(?:exports|export)$/.test(new URL(request.url).pathname))
-          ? requested || undefined
-          : undefined;
-      return await withPublishedRegistry(async () => {
-        const value = await work();
-        if (value instanceof Response) {
-          value.headers.set('Cache-Control', 'private, no-store');
-          value.headers.set('X-Liekan-Catalog-Version', getPublishedCatalog()?.version || '');
-          for (const [name, content] of Object.entries(headers())) value.headers.set(name, content);
-          return value;
-        }
-        return Response.json(value, {
-          headers: {
-            'Cache-Control': 'private, no-store',
-            'X-Liekan-Catalog-Version': getPublishedCatalog()?.version || '',
-            ...headers(),
+  return withQueryCacheHeaders(
+    async () => {
+      try {
+        const requested = request?.headers.get('x-liekan-catalog-version');
+        if (requested && !z.uuid().safeParse(requested).success)
+          throw new LiekanError('目录版本无效', 400);
+        const pinned =
+          request &&
+          (request.method === 'GET' || /\/(?:exports|export)$/.test(new URL(request.url).pathname))
+            ? requested || undefined
+            : undefined;
+        const respond = async () => {
+          const value = await work();
+          const response = value instanceof Response ? value : Response.json(value);
+          response.headers.set('Cache-Control', 'private, no-store');
+          if (useCatalog)
+            response.headers.set('X-Liekan-Catalog-Version', getPublishedCatalog()?.version || '');
+          for (const [name, content] of Object.entries(headers())) response.headers.set(name, content);
+          return response;
+        };
+        return await (useCatalog ? withPublishedRegistry(respond, pinned) : respond());
+      } catch (error) {
+        if (error instanceof AnalyticsRestart || warehouseTransient(error)) throw error;
+        const status = error instanceof LiekanError ? error.status : 500;
+        return Response.json(
+          {
+            error: {
+              message:
+                error instanceof LiekanError ? error.message : '数据查询失败，请检查服务状态',
+              status,
+              code: error instanceof LiekanError ? error.code : 'liekan-error',
+            },
           },
-        });
-      }, pinned);
-    } catch (error) {
-      if (error instanceof AnalyticsRestart) throw error;
-      const status = error instanceof LiekanError ? error.status : 500;
-      return Response.json(
-        {
-          error: {
-            message: error instanceof LiekanError ? error.message : '数据查询失败，请检查服务状态',
+          {
             status,
-            code: error instanceof LiekanError ? error.code : 'liekan-error',
+            headers: {
+              'Cache-Control': 'private, no-store',
+              ...([429, 503].includes(status)
+                ? {
+                    'Retry-After': String(
+                      error instanceof AnalyticsUnavailable ? error.retryAfter : 60,
+                    ),
+                  }
+                : {}),
+            },
           },
-        },
-        {
-          status,
-          headers: {
-            'Cache-Control': 'private, no-store',
-            ...([429, 503].includes(status)
-              ? {
-                  'Retry-After': String(
-                    error instanceof AnalyticsUnavailable ? error.retryAfter : 60,
-                  ),
-                }
-              : {}),
-          },
-        },
-      );
-    }
-  });
+        );
+      }
+    },
+    request,
+    true,
+  );
 }
 
 export function requestApi(
@@ -94,4 +95,8 @@ export function requestApi(
   headers?: () => Record<string, string>,
 ) {
   return api(work, headers, request);
+}
+
+export function requestApiWithoutCatalog(request: Request, work: () => Promise<unknown>) {
+  return api(work, undefined, request, false);
 }
