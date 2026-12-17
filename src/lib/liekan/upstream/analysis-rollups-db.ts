@@ -5,8 +5,8 @@ import { CRAWLER_POPULATION_VERSION } from '../rules/population';
 import { staticRequestExtensionPattern } from './log-content-boundary';
 import {
   ANALYSIS_ROLLUP_VERSION,
-  ANALYSIS_GLOBAL_LIMIT,
-  ANALYSIS_SITE_LIMIT,
+  getAnalysisGlobalLimit,
+  getAnalysisSiteLimit,
   type AnalysisTx,
 } from './analysis-rollups-model';
 
@@ -92,8 +92,8 @@ export async function analysisCapacity(tx: AnalysisTx, websiteId: string) {
   return {
     siteBytes: String((site?.bytes || 0n) + BigInt(reserve)),
     globalBytes: String(physical.bytes),
-    siteLimit: ANALYSIS_SITE_LIMIT,
-    globalLimit: ANALYSIS_GLOBAL_LIMIT,
+    siteLimit: getAnalysisSiteLimit(),
+    globalLimit: getAnalysisGlobalLimit(),
   };
 }
 

@@ -18,8 +18,6 @@ import {
   analysisHash,
   ANALYSIS_ROLLUP_VERSION,
   ANALYSIS_CHUNK_SIZE,
-  ANALYSIS_SITE_LIMIT,
-  ANALYSIS_GLOBAL_LIMIT,
   analysisNextBoundary,
   analysisCompletedUnits,
   analysisBuildPrioritySql,
@@ -283,6 +281,18 @@ async function queueRecovery(
   );
 }
 
+function exceedsAnalysisCapacity(capacity: {
+  siteBytes: string;
+  globalBytes: string;
+  siteLimit: number;
+  globalLimit: number;
+}) {
+  return (
+    BigInt(capacity.siteBytes) >= BigInt(capacity.siteLimit) ||
+    BigInt(capacity.globalBytes) >= BigInt(capacity.globalLimit)
+  );
+}
+
 /** One <=2000-row keyset chunk or one atomic manifest publication per call. */
 export async function runOneAnalysisWorkUnit(
   buildId?: string,
@@ -350,11 +360,7 @@ export async function runOneAnalysisWorkUnit(
       }
       if (!state.generation) {
         const capacity = await analysisCapacity(tx, row.website_id);
-        if (
-          BigInt(capacity.siteBytes) >= BigInt(ANALYSIS_SITE_LIMIT) ||
-          BigInt(capacity.globalBytes) >= BigInt(ANALYSIS_GLOBAL_LIMIT)
-        )
-          throw new Error('analysis-capacity-limited');
+        if (exceedsAnalysisCapacity(capacity)) throw new Error('analysis-capacity-limited');
         state.pathComplete = expansion.path_expansion && wholeHour;
         state.generation = randomUUID();
         state.chunkSize = Math.max(100, Math.floor(ANALYSIS_CHUNK_SIZE / 2 ** row.attempts));
@@ -384,11 +390,7 @@ export async function runOneAnalysisWorkUnit(
       }
       await chargeAnalysisGeneration(tx, row.website_id, state.generation, chunk.bytes);
       const chunkCapacity = await analysisCapacity(tx, row.website_id);
-      if (
-        BigInt(chunkCapacity.siteBytes) >= BigInt(ANALYSIS_SITE_LIMIT) ||
-        BigInt(chunkCapacity.globalBytes) >= BigInt(ANALYSIS_GLOBAL_LIMIT)
-      )
-        throw new Error('analysis-capacity-limited');
+      if (exceedsAnalysisCapacity(chunkCapacity)) throw new Error('analysis-capacity-limited');
       state.rows = String(BigInt(state.rows || '0') + BigInt(chunk.rows));
       if (chunk.after_time) {
         state.afterTime = chunk.after_time;
@@ -453,11 +455,7 @@ export async function runOneAnalysisWorkUnit(
         state.fingerprint = await fingerprint(tx, fresh, state);
       }
       const capacity = await analysisCapacity(tx, fresh.website_id);
-      if (
-        BigInt(capacity.siteBytes) >= BigInt(ANALYSIS_SITE_LIMIT) ||
-        BigInt(capacity.globalBytes) >= BigInt(ANALYSIS_GLOBAL_LIMIT)
-      )
-        throw new Error('analysis-capacity-limited');
+      if (exceedsAnalysisCapacity(capacity)) throw new Error('analysis-capacity-limited');
       // Remove overlapping empty-span manifests before installing the mutually exclusive replacement.
       // Preserve published generations via the previous_generation pointer for ordinary replacement.
       const overlaps = await tx.$queryRawUnsafe<
