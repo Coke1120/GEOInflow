@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { QueryCache, type CachedResult } from './query-cache';
 import { installAnalyticsRuntime } from './analytics-runtime';
 import { AnalyticsRedis } from './analytics-redis';
-import { analyticsGate, AnalyticsGate } from './analytics-budget';
+import { analyticsGate, AnalyticsGate, analyticsComputationGate } from './analytics-budget';
 import { getQuerySnapshot } from './query-snapshot';
 import {
   bindCacheRequest,
@@ -15,6 +15,14 @@ import { currentCacheContext } from './cache-context';
 import { withinAnalysisPermit } from './analysis-permit-context';
 import { primaryMetadataClient } from './analytics-deadline';
 
+const warehouse = vi.hoisted(() => ({
+  report: vi.fn(async (work: () => Promise<unknown>, _options: unknown) => work()),
+}));
+vi.mock('./warehouse-report-snapshot', () => ({ withinWarehouseReport: warehouse.report }));
+
+vi.mock('./crawler-registry-context', () => ({
+  withPublishedRegistry: (work: () => unknown) => work(),
+}));
 vi.mock('./analytics-hot', () => ({
   rememberAnalyticsHot: vi.fn(async () => {}),
   reserveWorkerComputation: vi.fn(async () => true),
@@ -22,7 +30,9 @@ vi.mock('./analytics-hot', () => ({
 const id = '50000000-0000-4000-8000-000000000001';
 const tags = [`website:${id}`];
 let strong = 0,
-  data = 0;
+  data = 0,
+  publication = 0,
+  deletion = 0;
 const sql = vi.fn();
 function primary() {
   return {
@@ -35,6 +45,8 @@ function primary() {
         },
         $queryRawUnsafe: async (query: string) => {
           sql(query);
+          if (query.includes('LEFT JOIN liekan_warehouse_site'))
+            return [{ id, revision: String(strong - publication), deletion: String(deletion) }];
           if (query.includes('FROM liekan_analytics_revision'))
             return [{ type: 'website', id, revision: String(snapshot?.strong ?? strong) }];
           if (query.includes('FROM liekan_log_state'))
@@ -102,6 +114,8 @@ beforeEach(() => {
   vi.stubEnv('DATABASE_URL', 'postgresql://test:test@localhost/test');
   strong = 0;
   data = 0;
+  publication = 0;
+  deletion = 0;
   sql.mockClear();
 });
 afterEach(() => {
@@ -384,6 +398,82 @@ it('restarts the whole request when a definition changed after resolving filters
   expect(await response.json()).toEqual({ version: 1 });
   expect(calls).toBe(2);
 });
+it('finishes a website summary during continuous publication and invalidates it after deletion', async () => {
+  vi.stubEnv('LIEKAN_ANALYTICS_BACKEND', 'clickhouse');
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(1000);
+  const cache = new QueryCache();
+  installAnalyticsRuntime(cache, primary, disabled());
+  const load = vi.fn(async () => {
+    const result = { publication, deletion };
+    strong++;
+    publication++;
+    return result;
+  });
+  const request = () =>
+    withQueryCacheHeaders(async () => {
+      bindCacheRequest(
+        new Request('http://localhost/api/liekan/websites/summary'),
+        { user: { id, role: 'admin' } },
+        undefined,
+        undefined,
+        { allowWarehousePublicationAdvance: true },
+      );
+      await prepareAnalyticsVersions(tags);
+      return Response.json((await cache.read('website-summary', 30000, tags, load)).value);
+    });
+  const initial = await request();
+  expect(initial.status).toBe(200);
+  expect(await initial.json()).toEqual({ publication: 0, deletion: 0 });
+  expect(await (await request()).json()).toEqual({ publication: 0, deletion: 0 });
+  expect(load).toHaveBeenCalledOnce();
+
+  vi.setSystemTime(31001);
+  expect(await (await request()).json()).toEqual({ publication: 1, deletion: 0 });
+  expect(load).toHaveBeenCalledTimes(2);
+
+  deletion++;
+  const afterDeletion = await request();
+  expect(afterDeletion.status).toBe(200);
+  expect(await afterDeletion.json()).toEqual({ publication: 2, deletion: 1 });
+  expect(load).toHaveBeenCalledTimes(3);
+});
+it.each([
+  '/api/liekan/websites/SITE/page-report',
+  '/api/liekan/websites/SITE/log-entries',
+  '/api/liekan/websites/SITE/log-count',
+  '/api/liekan/websites/SITE/log-summary',
+  '/api/websites/SITE/sessions',
+  '/api/websites/SITE/retention',
+  '/api/websites/SITE/active',
+])(
+  'pins reporting HTTP scope before preparation and preserves it across auth rebinds: %s',
+  async path => {
+    vi.stubEnv('LIEKAN_ANALYTICS_BACKEND', 'clickhouse');
+    const cache = new QueryCache();
+    installAnalyticsRuntime(cache, primary, disabled());
+    const request = new Request(`http://localhost${path.replace('SITE', id)}`);
+    const load = vi.fn(async () => {
+      const result = { publication, deletion };
+      strong++;
+      publication++;
+      return result;
+    });
+    const run = () =>
+      withQueryCacheHeaders(async () => {
+        bindCacheRequest(request, { user: { id, role: 'admin' } });
+        await prepareAnalyticsVersions(tags);
+        bindCacheRequest(request, { user: { id, role: 'admin' } }, {}, async () => true);
+        return Response.json((await cache.read('pinned-report', 30000, tags, load)).value);
+      }, request);
+    expect((await run()).status).toBe(200);
+    expect(load).toHaveBeenCalledOnce();
+    expect(await (await run()).json()).toEqual({ publication: 0, deletion: 0 });
+    deletion++;
+    expect(await (await run()).json()).toEqual({ publication: 1, deletion: 1 });
+    expect(load).toHaveBeenCalledTimes(2);
+  },
+);
 it('isolates public scopes and rechecks authorization before cached data is returned', async () => {
   const cache = new QueryCache();
   installAnalyticsRuntime(cache, primary, disabled());
@@ -453,6 +543,61 @@ it('sets real SQL timeouts before execution and releases concurrency after the t
   await running;
   expect(gate.state.active).toBe(0);
 });
+it.each([
+  'metadata-acquisition',
+  'metadata-statements',
+  'compute-acquisition',
+  'early-statement',
+  'expired-transaction',
+  'expired-statement',
+  'expired-before-statement',
+])('preserves the runtime retry classification for %s', async phase => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(1000);
+  const cache = new QueryCache();
+  const failure = Object.assign(
+    new Error(
+      phase === 'expired-statement'
+        ? 'canceling statement due to statement timeout'
+        : 'Unable to start a transaction in the given time',
+    ),
+    phase === 'expired-statement' ? { code: 'P2010', meta: { code: '57014' } } : { code: 'P2028' },
+  );
+  const provider = () => ({
+    $transaction: async (work: (tx: unknown) => Promise<unknown>, options: any) => {
+      if (
+        phase === 'metadata-acquisition' ||
+        (phase === 'compute-acquisition' && options.isolationLevel === 'RepeatableRead')
+      )
+        throw failure;
+      return primary().$transaction(async tx => {
+        if (phase === 'metadata-statements') {
+          const query = tx.$queryRawUnsafe;
+          tx.$queryRawUnsafe = async (statement: string) => {
+            const result = await query(statement);
+            if (statement.includes('FROM liekan_analytics_revision')) vi.setSystemTime(6001);
+            return result;
+          };
+        }
+        return work(tx);
+      }, options);
+    },
+  });
+  installAnalyticsRuntime(cache, provider, disabled());
+  const load = vi.fn(async () => {
+    if (phase.startsWith('expired-')) vi.setSystemTime(61001);
+    if (phase === 'expired-before-statement') return getQuerySnapshot().$queryRawUnsafe('SELECT 1');
+    throw failure;
+  });
+  await expect(cache.read('runtime-timeout-' + phase, 30000, tags, load)).rejects.toMatchObject({
+    status: 503,
+    code: phase.startsWith('expired-') ? 'analysis-query-timeout' : 'liekan-error',
+  });
+  expect(load).toHaveBeenCalledTimes(
+    phase.startsWith('metadata-') || phase.endsWith('acquisition') ? 0 : 1,
+  );
+  expect(analyticsGate.state).toEqual({ active: 0, queued: 0 });
+});
 it.each(['leader', 'joined'])(
   'checks each consumer when the %s membership is removed during shared computation',
   async victim => {
@@ -502,6 +647,37 @@ it.each(['leader', 'joined'])(
     expect(currentCacheContext()).toBeUndefined();
   },
 );
+it('keeps a joined-reader wait timeout transient while the producer can still finish', async () => {
+  vi.useFakeTimers();
+  const cache = new QueryCache();
+  installAnalyticsRuntime(cache, primary, disabled());
+  let release!: () => void, started!: () => void;
+  const held = new Promise<void>(resolve => (release = resolve));
+  const entered = new Promise<void>(resolve => (started = resolve));
+  const load = vi.fn(async () => {
+    started();
+    await held;
+    return 7;
+  });
+  const producer = analyticsWorkerContext(id, { private: true }, () =>
+    cache.read('joined-wait', 30000, tags, load),
+  );
+  await entered;
+  try {
+    const waiting = analyticsWorkerContext(
+      id,
+      { private: true },
+      () => cache.read('joined-wait', 30000, tags, load),
+      { deadline: Date.now() + 30 },
+    ).catch(error => error);
+    await vi.advanceTimersByTimeAsync(30);
+    expect(await waiting).toMatchObject({ status: 503, code: 'liekan-error' });
+    expect(load).toHaveBeenCalledOnce();
+  } finally {
+    release();
+    expect((await producer).value).toBe(7);
+  }
+});
 it('coalesces manual refreshes across instances and applies the actor cooldown across instances', async () => {
   const redis = new MemoryRedis(''),
     first = new QueryCache(),
@@ -635,30 +811,142 @@ it('keeps dashboard computation independent of occupied heavy computation slots'
     await Promise.allSettled([...heavy, short]);
   }
 });
-it('keeps the dashboard computation slot bounded across concurrent requests', async () => {
+it('admits two dashboard computations and queues a third until a slot settles', async () => {
   const cache = new QueryCache();
   installAnalyticsRuntime(cache, primary, disabled());
-  let release!: () => void, began!: () => void;
-  const held = new Promise<void>(resolve => (release = resolve)),
-    started = new Promise<void>(resolve => (began = resolve));
+  const permit = { token: id, epoch: '1', lane: 'dashboard' as const };
+  const gate = await withinAnalysisPermit(permit, async () => analyticsComputationGate());
+  const releases: (() => void)[] = [];
   const run = (key: string, load: () => Promise<unknown>) =>
-    withinAnalysisPermit({ token: id, epoch: '1', lane: 'dashboard' }, () =>
-      cache.read(key, 30000, tags, load),
-    );
-  const first = run('dashboard-first', async () => {
-    began();
-    await held;
-    return 1;
-  });
-  await started;
-  const secondLoad = vi.fn(async () => 2),
-    second = run('dashboard-second', secondLoad);
+    withinAnalysisPermit(permit, () => cache.read(key, 30000, tags, load));
+  const first = run(
+    'dashboard-first',
+    () => new Promise(resolve => releases.push(() => resolve(1))),
+  );
+  const second = run(
+    'dashboard-second',
+    () => new Promise(resolve => releases.push(() => resolve(2))),
+  );
+  let third: Promise<unknown>;
+  const thirdLoad = vi.fn(async () => 3);
   try {
-    await new Promise(resolve => setTimeout(resolve, 50));
-    expect(secondLoad).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    third = run('dashboard-third', thirdLoad);
+    await vi.waitFor(() => expect(gate.state).toEqual({ active: 2, queued: 1 }));
+    expect(thirdLoad).not.toHaveBeenCalled();
+    releases[0]();
+    await first;
+    await third;
+    expect(thirdLoad).toHaveBeenCalledOnce();
+    expect(gate.state).toEqual({ active: 1, queued: 0 });
+  } finally {
+    for (const release of releases) release();
+    await Promise.allSettled([first, second, third]);
+  }
+});
+
+it('runs CH computation outside PG transactions while fencing control versions before and after', async () => {
+  vi.stubEnv('LIEKAN_ANALYTICS_BACKEND', 'clickhouse');
+  const cache = new QueryCache();
+  let active = 0;
+  const connection = primary();
+  const tx = vi.fn(async (work: any, options: any) => {
+    active++;
+    try {
+      return await connection.$transaction(work, options);
+    } finally {
+      active--;
+    }
+  });
+  installAnalyticsRuntime(cache, () => ({ $transaction: tx }), disabled());
+  const load = vi.fn(async () => {
+    expect(active).toBe(0);
+    expect(getQuerySnapshot()).toBeUndefined();
+    return { count: 3 };
+  });
+  const result = await cache.read('warehouse-no-long-pg-transaction', 30000, tags, load);
+  expect(result.value).toEqual({ count: 3 });
+  expect(warehouse.report).toHaveBeenCalledWith(
+    load,
+    expect.objectContaining({ deadline: expect.any(Number) }),
+  );
+  expect(tx.mock.calls.every(([, options]) => options.isolationLevel !== 'RepeatableRead')).toBe(
+    true,
+  );
+  const mutations = vi.fn(async () => {
+    if (mutations.mock.calls.length === 1) strong++;
+    return { revision: strong };
+  });
+  expect((await cache.read('warehouse-mutation', 30000, tags, mutations)).value).toEqual({
+    revision: 1,
+  });
+  expect(mutations).toHaveBeenCalledTimes(2);
+});
+
+it('does not cancel a shared CH computation when only its first viewer disconnects', async () => {
+  vi.stubEnv('LIEKAN_ANALYTICS_BACKEND', 'clickhouse');
+  const cache = new QueryCache();
+  installAnalyticsRuntime(cache, primary, disabled());
+  let release!: () => void;
+  let signal!: AbortSignal;
+  const load = vi.fn(async () => {
+    signal = (warehouse.report.mock.lastCall[1] as { signal: AbortSignal }).signal;
+    return new Promise<number>((resolve, reject) => {
+      release = () => resolve(7);
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  });
+  const request = (abort: AbortController) =>
+    withQueryCacheHeaders(async () => {
+      bindCacheRequest(new Request('http://localhost', { signal: abort.signal }), { user: { id } });
+      return Response.json((await cache.read('shared-ch-disconnect', 30000, tags, load)).value);
+    });
+  const firstAbort = new AbortController(),
+    secondAbort = new AbortController();
+  const first = request(firstAbort).catch(error => error);
+  await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+  const second = request(secondAbort).catch(error => error);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  firstAbort.abort();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  try {
+    expect(signal.aborted).toBe(false);
   } finally {
     release();
-    await Promise.allSettled([first, second]);
+    await first;
   }
-  expect(secondLoad).toHaveBeenCalledOnce();
+  expect((await second).status).toBe(200);
+  expect(load).toHaveBeenCalledOnce();
+});
+
+it('cancels CH work after its last viewer leaves and permits a subsequent retry', async () => {
+  vi.stubEnv('LIEKAN_ANALYTICS_BACKEND', 'clickhouse');
+  const cache = new QueryCache();
+  installAnalyticsRuntime(cache, primary, disabled());
+  let signal!: AbortSignal;
+  let settle!: () => void;
+  const load = vi.fn(async () => {
+    signal = (warehouse.report.mock.lastCall[1] as { signal: AbortSignal }).signal;
+    return new Promise<number>((_, reject) => {
+      settle = () => reject(signal.reason);
+    });
+  });
+  const abort = new AbortController();
+  const first = withQueryCacheHeaders(async () => {
+    bindCacheRequest(new Request('http://localhost', { signal: abort.signal }), { user: { id } });
+    return Response.json((await cache.read('all-ch-disconnect', 30000, tags, load)).value);
+  }).catch(error => error);
+  await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+  abort.abort();
+  await first;
+  expect(signal.aborted).toBe(true);
+  const next = withQueryCacheHeaders(async () => {
+    bindCacheRequest(new Request('http://localhost'), { user: { id } });
+    return Response.json((await cache.read('all-ch-disconnect', 30000, tags, async () => 9)).value);
+  });
+  const result = expect(next.then(response => response.json())).resolves.toBe(9);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  settle();
+  await result;
+  await vi.waitFor(() => expect(analyticsComputationGate().state.active).toBe(0));
 });

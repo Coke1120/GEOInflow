@@ -1,16 +1,16 @@
 'use client';
-import { verificationReasonLabel } from '@/lib/liekan/rules/verification-labels';
-import { useLiekanI18n } from '@/lib/liekan/i18n/client';
-
-import { geographyEmptyText } from '@/lib/liekan/contracts/geography';
 import { useEffect, useRef, useState } from 'react';
-import styles from '@/styles/liekan/Shell.module.css';
 import {
   countryName,
+  type GeographyDisplay,
+  geographyEmptyText,
   geographyLabel,
   regionName,
-  type GeographyDisplay,
 } from '@/lib/liekan/contracts/geography';
+import { pageUrl } from '@/lib/liekan/contracts/page-url';
+import { useLiekanI18n } from '@/lib/liekan/i18n/client';
+import { verificationReasonLabel } from '@/lib/liekan/rules/verification-labels';
+import styles from '@/styles/liekan/Shell.module.css';
 import { chartOptions } from './chartOptions';
 import { loadEcharts } from './chartRuntime';
 import { ChartLoading, LoadingLines, Skeleton, useDataLoading } from './DataLoading';
@@ -27,9 +27,8 @@ import {
 } from './data';
 import { Button } from './features/ui';
 import { observeChartLayout } from './mobileChart';
-import { useReportActions } from './ReportContext';
 import { pageLink, pageSequence } from './PageLink';
-import { pageUrl } from '@/lib/liekan/contracts/page-url';
+import { useReportActions } from './ReportContext';
 import type { DataState, LiekanReport, Row } from './types';
 
 function reportState(report: LiekanReport, table?: string): DataState {
@@ -63,6 +62,7 @@ export function MetricCard({
   const loading = useDataLoading();
   const card = report?.cards.find(card => card.label === label);
   const place = report?.meta?.geography?.cards?.[label];
+  const today = label === '今日总请求' ? report?.meta.todayRequests : undefined;
   const display =
     place && i18n.locale === 'en-US'
       ? label === '海外 TOP1'
@@ -92,6 +92,17 @@ export function MetricCard({
             {i18n.system(card?.detail || stateLabels[card?.state || 'not_connected']) ||
               i18n.text('当前统计范围')}
             {card?.state === 'estimated' && card.detail ? i18n.text(' · 估算') : ''}
+            {today?.dataThrough !== undefined && (
+              <span className="block" role="status">
+                {i18n.text('数据截至 {v0}', [
+                  new Date(today.dataThrough).toLocaleString(i18n.locale, {
+                    timeZone: today.range.timezone,
+                    hour12: false,
+                  }),
+                ])}
+                {today.updateError && <> · {i18n.text('更新失败，当前显示上次读取的数据')}</>}
+              </span>
+            )}
           </>
         )}
       </p>
@@ -110,6 +121,9 @@ export function ReferenceChart({
   const i18n = useLiekanI18n();
   const loading = useDataLoading();
   const container = useRef<HTMLDivElement>(null);
+  const instanceRef = useRef<any>(undefined);
+  const instanceIdRef = useRef<string | undefined>(undefined);
+  const instanceLocaleRef = useRef<string | undefined>(undefined);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const chart = report?.charts[id];
@@ -125,6 +139,15 @@ export function ReferenceChart({
   ]);
   const hasData =
     !!chart && (chart.series.some(s => s.values.length > 0) || (chart.rows?.length || 0) > 0);
+  const disposeInstance = () => {
+    try {
+      instanceRef.current?.dispose();
+    } catch {}
+    instanceRef.current = undefined;
+    instanceIdRef.current = undefined;
+    instanceLocaleRef.current = undefined;
+  };
+  useEffect(() => disposeInstance, []);
   useEffect(() => {
     setFailed(false);
     const previous = interaction.current;
@@ -139,36 +162,45 @@ export function ReferenceChart({
     interaction.current = retained;
     if (loading || !hasData || !container.current) {
       retained.option = undefined;
+      disposeInstance();
       return;
     }
     let disposed = false;
-    let instance: any;
     let stopLayout: () => void;
-    const cleanup = (remember = false) => {
+    const stopOnly = (remember = false) => {
       stopLayout?.();
       stopLayout = undefined;
       if (!remember) retained.option = undefined;
-      else if (instance) {
+      else if (instanceRef.current) {
         try {
-          retained.option = instance.getOption() ?? retained.option;
+          retained.option = instanceRef.current.getOption() ?? retained.option;
         } catch {
           retained.option = undefined;
         }
       }
-      try {
-        instance?.dispose();
-      } catch {}
-      instance = undefined;
     };
     const fail = () => {
       if (disposed) return;
-      cleanup();
+      stopOnly(false);
+      disposeInstance();
       setFailed(true);
     };
     loadEcharts()
       .then(echarts => {
         if (disposed || !container.current) return;
-        instance = echarts.init(container.current, 'v5');
+        if (
+          instanceRef.current &&
+          (instanceIdRef.current !== id ||
+            instanceLocaleRef.current !== i18n.locale ||
+            instanceRef.current.isDisposed?.())
+        ) {
+          disposeInstance();
+        }
+        const instance =
+          instanceRef.current ??
+          ((instanceIdRef.current = id),
+          (instanceLocaleRef.current = i18n.locale),
+          (instanceRef.current = echarts.init(container.current, 'v5')));
         const places = report?.meta?.geography?.charts?.[id];
         const displayChart =
           places && i18n.locale === 'en-US'
@@ -213,7 +245,7 @@ export function ReferenceChart({
       .catch(fail);
     return () => {
       disposed = true;
-      cleanup(true);
+      stopOnly(true);
     };
   }, [
     id,
@@ -617,7 +649,8 @@ export function ReportRows({
 }) {
   const i18n = useLiekanI18n();
   const a = useReportActions();
-  const loading = useDataLoading();
+  const pageRead = a.tablePageRead?.table === table ? a.tablePageRead : undefined;
+  const loading = useDataLoading() || pageRead?.loading;
   const fields = columns[table] || [];
   const meta = report?.meta;
   // 服务端分页模式：meta.tablePages 有键 = 该表已是服务端切片，页码/总数/页宽全部来自
@@ -648,14 +681,21 @@ export function ReportRows({
   // 按 pageSize 切窗呈现全局页码；批内翻页本地完成，跨批边界经 onLogsPage 换批，
   // pendingBatch 记录跨批目标页，等新批到达后落到批内对应位置。
   const logsWindow =
-    paged && table === 'logBody' && typeof meta?.totalLogs === 'number' ? meta : null;
+    paged && table === 'logBody' && (typeof meta?.totalLogs === 'number' || meta?.logReadBoundary)
+      ? meta
+      : null;
   const batchPage = logsWindow ? logsWindow.page || 1 : 0;
   const batchPerPages = logsWindow
     ? Math.max(1, Math.ceil((logsWindow.pageSize || 100) / perPage))
     : 0;
   const batchFirstGlobal = logsWindow ? (batchPage - 1) * batchPerPages + 1 : 0;
   const batchLastGlobal = logsWindow ? batchFirstGlobal + batchPerPages - 1 : 0;
-  const globalPages = logsWindow ? Math.max(1, Math.ceil(logsWindow.totalLogs / perPage)) : 0;
+  const totalKnown = typeof logsWindow?.totalLogs === 'number';
+  const globalPages = logsWindow
+    ? totalKnown
+      ? Math.max(1, Math.ceil(logsWindow.totalLogs / perPage))
+      : batchFirstGlobal + pages - 1 + (logsWindow.logHasMore ? 1 : 0)
+    : 0;
   const desiredGlobal = logsWindow
     ? pendingBatch
       ? Math.min(pendingBatch.target, globalPages)
@@ -682,7 +722,7 @@ export function ReportRows({
     <>
       <tbody className="divide-y divide-line/60" id={table} aria-busy={loading || undefined}>
         {loading ? (
-          Array.from({ length: 3 }, (_, i) => (
+          Array.from({ length: pageRead?.loading ? Math.max(rows.length, 1) : 3 }, (_, i) => (
             <tr key={i} aria-hidden="true">
               {fields.map(([field], j) => (
                 <td key={field} className={cellClasses[table]?.[j] || 'px-4 py-3'}>
@@ -762,12 +802,23 @@ export function ReportRows({
         (serverPage
           ? serverPage.total > serverPage.pageSize
           : logsWindow
-            ? logsWindow.totalLogs > perPage
+            ? totalKnown
+              ? logsWindow.totalLogs > perPage
+              : selected.length > perPage || batchPage > 1 || logsWindow.logHasMore
             : selected.length > perPage) && (
           <tfoot>
             <tr>
               <td colSpan={fields.length} className="border-t border-line p-0">
+                {pageRead?.retry && (
+                  <div role="alert" className="px-6 pt-3 text-[11px] text-faint">
+                    {i18n.text('更新失败，当前显示上次读取的数据')}{' '}
+                    <button type="button" className="text-brand" onClick={pageRead.retry}>
+                      {i18n.text('重试')}
+                    </button>
+                  </div>
+                )}
                 <Pager
+                  disabled={pageRead?.loading}
                   total={
                     serverPage
                       ? serverPage.total
@@ -775,18 +826,36 @@ export function ReportRows({
                         ? logsWindow.totalLogs
                         : selected.length
                   }
-                  page={serverPage ? serverPage.page : logsWindow ? desiredGlobal : safePage}
+                  page={
+                    pageRead?.loading
+                      ? pageRead.page
+                      : serverPage
+                        ? serverPage.page
+                        : logsWindow
+                          ? desiredGlobal
+                          : safePage
+                  }
                   pages={
                     serverPage
                       ? Math.max(1, Math.ceil(serverPage.total / serverPage.pageSize))
                       : logsWindow
-                        ? globalPages
+                        ? totalKnown
+                          ? globalPages
+                          : undefined
                         : pages
                   }
-                  label={
-                    serverPage && table !== 'cityBody' && (a.filter || a.sort.label || a.query)
-                      ? i18n.text('当前页内筛选')
+                  pending={!!logsWindow && !totalKnown && logsWindow.logParts?.count !== 'failed'}
+                  hasNext={
+                    logsWindow && !totalKnown
+                      ? safePage < pages || !!logsWindow.logHasMore
                       : undefined
+                  }
+                  label={
+                    pageRead?.loading
+                      ? i18n.text('正在读取')
+                      : serverPage && table !== 'cityBody' && (a.filter || a.sort.label || a.query)
+                        ? i18n.text('当前页内筛选')
+                        : undefined
                   }
                   onPrev={
                     serverPage
@@ -817,7 +886,12 @@ export function ReportRows({
                               return;
                             }
                             if (!a.onLogsPage || !logsWindow.nextCursor) return;
-                            if (batchLastGlobal + 1 > globalPages) return;
+                            if (
+                              totalKnown
+                                ? batchLastGlobal + 1 > globalPages
+                                : !logsWindow.logHasMore
+                            )
+                              return;
                             setPendingBatch({
                               target: batchLastGlobal + 1,
                               batchPage: batchPage + 1,
@@ -840,12 +914,16 @@ function Pager({
   pages,
   label,
   disabled,
+  pending,
+  hasNext,
   onPrev,
   onNext,
 }: {
-  total: number;
+  total?: number;
   page: number;
-  pages: number;
+  pages?: number;
+  pending?: boolean;
+  hasNext?: boolean;
   label?: string;
   disabled?: boolean;
   onPrev: () => void;
@@ -856,20 +934,34 @@ function Pager({
     <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-3" data-report-pager>
       <span className="text-[11px] text-faint">
         {label ? `${label} · ` : ''}
-        {i18n.fragment('共 ', true, true)}
-        {formatValue(total)}
-        {i18n.unit(' 条', formatValue(total), true, false)}
+        {total === undefined ? (
+          pending ? (
+            i18n.text('正在读取')
+          ) : (
+            i18n.system(stateLabels.unavailable)
+          )
+        ) : (
+          <>
+            {i18n.fragment('共 ', true, true)}
+            {formatValue(total)}
+            {i18n.unit(' 条', formatValue(total), true, false)}
+          </>
+        )}
       </span>
       <div className="flex items-center gap-2">
         <span className="num text-[11px] text-faint">
           {i18n.fragment('第 ', false, true)}
-          {formatValue(page)} / {formatValue(pages)}
+          {formatValue(page)} /{' '}
+          {pages === undefined ? <Skeleton width="1.5em" /> : formatValue(pages)}
           {i18n.unit(' 页', formatValue(pages), true, false)}
         </span>
         <Button disabled={disabled || page <= 1} onClick={onPrev}>
           {i18n.text('上一页')}
         </Button>
-        <Button disabled={disabled || page >= pages} onClick={onNext}>
+        <Button
+          disabled={disabled || (hasNext === undefined ? page >= pages : !hasNext)}
+          onClick={onNext}
+        >
           {i18n.text('下一页')}
         </Button>
       </div>
@@ -888,21 +980,27 @@ export function ReportList({
   pageSize?: number;
 }) {
   const i18n = useLiekanI18n();
+  const actions = useReportActions();
   const loading = useDataLoading();
   const sourceRows = report?.tables[id] || [];
-  const perPage = typeof pageSize === 'number' && pageSize > 0 ? pageSize : 0;
+  const serverPage = report?.meta.tablePages?.[id];
+  const perPage =
+    serverPage?.pageSize ?? (typeof pageSize === 'number' && pageSize > 0 ? pageSize : 0);
   const paged = id !== 'envGrid' && perPage > 0;
   const [page, setPage] = useState(1);
-  const pages = paged ? Math.max(1, Math.ceil(sourceRows.length / perPage)) : 1;
+  const total = serverPage?.total ?? sourceRows.length;
+  const pages = paged ? Math.max(1, Math.ceil(total / perPage)) : 1;
   useEffect(() => {
     if (page > pages) setPage(pages);
   }, [page, pages]);
-  const safePage = Math.min(page, pages);
-  const rows = paged
-    ? sourceRows.slice((safePage - 1) * perPage, safePage * perPage)
-    : tableLimits[id]
-      ? sourceRows.slice(0, tableLimits[id])
-      : sourceRows;
+  const safePage = serverPage?.page ?? Math.min(page, pages);
+  const rows = serverPage
+    ? sourceRows
+    : paged
+      ? sourceRows.slice((safePage - 1) * perPage, safePage * perPage)
+      : tableLimits[id]
+        ? sourceRows.slice(0, tableLimits[id])
+        : sourceRows;
   const journeyShareTotal =
     id === 'journeyList' ? rows.reduce((sum, row) => sum + (Number(row.count) || 0), 0) : 0;
   const state =
@@ -1113,14 +1211,22 @@ export function ReportList({
             })
           : empty}
       </div>
-      {paged && sourceRows.length > perPage && (
+      {paged && total > perPage && (
         <div className="border-t border-line">
           <Pager
-            total={sourceRows.length}
+            total={total}
             page={safePage}
             pages={pages}
-            onPrev={() => setPage(p => Math.max(1, p - 1))}
-            onNext={() => setPage(p => Math.min(pages, p + 1))}
+            onPrev={
+              serverPage
+                ? () => actions.onTablePage?.(id, Math.max(1, safePage - 1))
+                : () => setPage(p => Math.max(1, p - 1))
+            }
+            onNext={
+              serverPage
+                ? () => actions.onTablePage?.(id, Math.min(pages, safePage + 1))
+                : () => setPage(p => Math.min(pages, p + 1))
+            }
           />
         </div>
       )}

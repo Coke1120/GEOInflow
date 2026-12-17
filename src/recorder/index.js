@@ -1,4 +1,6 @@
 import { addCustomEvent, record } from 'rrweb';
+import { sanitizeTrackerUrl } from '../tracker/privacy';
+import { sanitizeReplayEvent } from './privacy';
 
 (window => {
   const { document } = window;
@@ -36,7 +38,7 @@ import { addCustomEvent, record } from 'rrweb';
   let heatmapEnabled = false;
   let sampleRate = 0.15;
   let heatmapSampleRate = 0.15;
-  let maskLevel = 'moderate';
+  let maskLevel = 'strict';
   let maxDuration = 300000;
   let blockSelector = '';
 
@@ -282,6 +284,7 @@ import { addCustomEvent, record } from 'rrweb';
   const queueHeatmapEvent = event => {
     heatmapBuffer.push({
       ...event,
+      url: sanitizeTrackerUrl(event.url),
       timestamp: Date.now(),
     });
 
@@ -309,14 +312,14 @@ import { addCustomEvent, record } from 'rrweb';
 
   const getMaskConfig = level => {
     switch (level) {
-      case 'strict':
+      case 'moderate':
         return {
           maskAllInputs: true,
-          maskTextSelector: '*',
         };
       default:
         return {
           maskAllInputs: true,
+          maskTextSelector: '*',
         };
     }
   };
@@ -442,6 +445,10 @@ import { addCustomEvent, record } from 'rrweb';
           stopReplay();
           return;
         }
+
+        // URL metadata and DOM attributes are outside rrweb's input/text masks.
+        // Clean the complete event before size checks and opaque fragmentation.
+        event = sanitizeReplayEvent(event);
 
         if (isReplayFullSnapshot(event)) {
           flushReplay();
