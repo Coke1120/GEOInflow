@@ -2,8 +2,34 @@ import { createHash } from 'node:crypto';
 
 export const ANALYSIS_ROLLUP_VERSION = 'analysis-rollups-v4';
 export const ANALYSIS_CHUNK_SIZE = 2000;
-export const ANALYSIS_SITE_LIMIT = 1024 ** 3;
-export const ANALYSIS_GLOBAL_LIMIT = 8 * 1024 ** 3;
+export const DEFAULT_ANALYSIS_SITE_LIMIT = 4 * 1024 ** 3;
+export const DEFAULT_ANALYSIS_GLOBAL_LIMIT = 8 * 1024 ** 3;
+
+function parsePositiveByteLimit(value: string | undefined, fallback: number): number {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return fallback;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export function getAnalysisSiteLimit(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return parsePositiveByteLimit(env.LIEKAN_ANALYSIS_SITE_LIMIT_BYTES, DEFAULT_ANALYSIS_SITE_LIMIT);
+}
+
+export function getAnalysisGlobalLimit(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return parsePositiveByteLimit(
+    env.LIEKAN_ANALYSIS_GLOBAL_LIMIT_BYTES,
+    DEFAULT_ANALYSIS_GLOBAL_LIMIT,
+  );
+}
+
+export const ANALYSIS_SITE_LIMIT = getAnalysisSiteLimit();
+export const ANALYSIS_GLOBAL_LIMIT = getAnalysisGlobalLimit();
 /** Keep today's short recovery units ahead of retained history within each site. */
 export const analysisBuildPrioritySql = `CASE
  WHEN b.actor_id IS NULL AND NOT b.automatic_history
